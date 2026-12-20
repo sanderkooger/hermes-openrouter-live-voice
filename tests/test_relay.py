@@ -135,21 +135,61 @@ def test_relay_response_create_dropped_and_speak_converted(tmp_path: Path) -> No
         with client.websocket_connect("/realtime?persona=assistant") as ws:
             up = upstreams[0]
             ws.send_json(SESSION_UPDATE)
-            ws.send_json({"type": "response.create", "event_id": "turn_1"})  # redundant: dropped
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "session.update" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+
+            # a response is active: a plain response.create must be dropped
+            up.feed({"type": "response.created", "response": {"id": "r1"}})
+            assert ws.receive_json()["type"] == "response.created"
+            ws.send_json({"type": "response.create", "event_id": "turn_1"})
+            # and a speak() response.create (instructions) is converted to a system
+            # item plus a plain response.create, once the active response ends
             ws.send_json({"type": "response.create",
                           "response": {"instructions": "Say exactly: hello from the start message."}})
-            deadline = time.monotonic() + 2
+            up.feed({"type": "response.done", "response": {"id": "r1"}})
+            deadline = time.monotonic() + 3
             while not any(e["type"] == "conversation.item.create" for e in up.sent):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
+            while not any(e["type"] == "response.create" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
             types = [e["type"] for e in up.sent]
-            assert "response.create" in types  # from the speak conversion only
-            assert types.count("conversation.item.create") == 1
+            assert types.count("response.create") == 1  # only the speak conversion's
             item = next(e for e in up.sent if e["type"] == "conversation.item.create")["item"]
             assert item["role"] == "system"
             assert "hello from the start message" in item["content"][0]["text"]
-            # the plain (event_id) response.create never reached upstream: only one response.create
-            assert types.count("response.create") == 1
+
+
+def test_relay_forwards_response_create_when_idle(tmp_path: Path) -> None:
+    """Kiosk's userTurn re-ask: after it cancelled a response, a new response.create is allowed."""
+    import time
+
+    upstreams: list[FakeUpstream] = []
+
+    async def factory(persona, settings, model):
+        upstreams.append(FakeUpstream())
+        return upstreams[-1]
+
+    with TestClient(make_app(tmp_path, factory)) as client:
+        with client.websocket_connect("/realtime?persona=assistant") as ws:
+            up = upstreams[0]
+            ws.send_json(SESSION_UPDATE)
+            ws.send_json({"type": "response.create", "event_id": "turn_2"})  # idle -> forwarded
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "response.create" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            # response.cancel while idle is dropped (provider would refuse it)
+            ws.send_json({"type": "response.cancel"})
+            ws.send_json({"type": "input_audio_buffer.append", "audio": B64})
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "input_audio_buffer.append" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert not any(e["type"] == "response.cancel" for e in up.sent)
 
 
 def test_relay_unknown_persona_reports_error(tmp_path: Path) -> None:

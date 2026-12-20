@@ -40,6 +40,12 @@ _RESPONSE_IDLE_WAIT_S = 10.0
 # swallows it instead of letting the provider error surface as a warning.
 _UNSUPPORTED_CLIENT_EVENTS = frozenset({"conversation.item.delete", "conversation.item.retrieve"})
 
+# Provider errors caused by the forced-VAD races above; the relay already handled
+# the intent (cancel / truncate) and Kiosk Satellite would only warn about them.
+_IGNORED_ERROR_PARAMS = frozenset({
+    "response.cancel", "conversation.item.truncate", "input_audio_buffer.speech_stopped",
+})
+
 
 @dataclass
 class _PendingCall:
@@ -111,20 +117,27 @@ class RealtimeRelay:
             event = self._rewrite_session_update(event)
         elif etype == "response.cancel":
             await self._cancel_calls()
+            if self._idle.is_set():
+                # No response is running (the forced-VAD answer already ended or
+                # never started): Qwen refuses the cancel with invalid_value.
+                log.debug("%s: dropping client response.cancel (no active response)", self._label)
+                return
         elif etype == "response.create":
-            # The pipeline auto-responds on speech (create_response is forced on),
-            # so a plain client response.create is redundant and Qwen refuses it
-            # with invalid_value. A response.create that carries per-response
-            # instructions (Kiosk Satellite's speak(), used by HA start_conversation
-            # start messages) becomes a system message plus a plain response.create.
+            # A response.create with per-response instructions (Kiosk Satellite's
+            # speak(), used by HA start_conversation start messages) becomes a
+            # system message plus a plain response.create.
             response_cfg = event.get("response")
             instructions = (response_cfg.get("instructions")
                             if isinstance(response_cfg, dict) else None)
             if isinstance(instructions, str) and instructions.strip():
                 await self._speak(instructions)
-            else:
-                log.debug("%s: dropping redundant client response.create", self._label)
-            return
+                return
+            # Plain turn cue (Kiosk Satellite's userTurn re-ask after it cancelled
+            # an auto-started answer): only when nothing is answering already —
+            # Qwen refuses a second response.create with invalid_value.
+            if not self._idle.is_set():
+                log.debug("%s: dropping response.create while a response is active", self._label)
+                return
         await self._up.send(event)
 
     async def _speak(self, instructions: str) -> None:
@@ -202,9 +215,18 @@ class RealtimeRelay:
         elif isinstance(parsed, rt.UpstreamError):
             raw_err = event.get("error")
             err: dict[str, Any] = raw_err if isinstance(raw_err, dict) else {}
+            param = str(err.get("param") or "")
+            # Races the forced-VAD flow creates: a client cancel/truncate that
+            # arrives just after the provider already ended the response. The
+            # provider answers invalid_value, which Kiosk Satellite would show
+            # as a warning; the relay already handled it, so do not pass it on.
+            if param in _IGNORED_ERROR_PARAMS:
+                log.debug("%s: ignoring upstream error for %s: %s",
+                          self._label, param, parsed.message)
+                return
             log.warning("%s: upstream error after client %s: %s (code=%s param=%s type=%s)",
                         self._label, self._last_client_type or "?", parsed.message,
-                        err.get("code"), err.get("param"), err.get("type"))
+                        err.get("code"), param or None, err.get("type"))
         elif isinstance(parsed, rt.FunctionCall):
             await self._on_function_call(parsed)
             return  # never forward tool-call events: the relay owns the tool loop

@@ -29,14 +29,19 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
    - `audio.input.transcription` is removed: OpenRouter refuses it during the alpha
      (Qwen still sends its own `conversation.item.input_audio_transcription.*` events);
    - everything else (format, silence durations, speed, …) passes through.
-3. Client events the provider cannot take are absorbed: a plain `response.create`
-   (OpenAI userTurn flow, or a client's own turn cue) is dropped because the forced VAD
-   already answers on speech; a `response.create` with per-response `instructions`
-   (Kiosk Satellite's `speak()`, used for HA `start_conversation` start messages) is
-   converted into a system item plus a plain `response.create`;
-   `conversation.item.delete` / `.retrieve` are dropped (OpenRouter answers
-   `invalid_value`, param `conversation.item.delete` — Kiosk Satellite sends `.delete`
-   to drop a false-trigger speech item).
+3. Client events the provider cannot take are absorbed: a `response.create` with
+   per-response `instructions` (Kiosk Satellite's `speak()`, used for HA
+   `start_conversation` start messages) is converted into a system item plus a plain
+   `response.create`; a plain `response.create` is forwarded only when no response is
+   active (Kiosk Satellite's userTurn re-ask after it cancelled a just-started answer —
+   Qwen accepts it then, and refuses it while a response is running);
+   `response.cancel` is forwarded only while a response is active (the forced VAD ends
+   the answer itself on barge-in, so the kiosk's own cancel is usually redundant and
+   Qwen would refuse it); `conversation.item.delete` / `.retrieve` are dropped
+   (OpenRouter answers `invalid_value`, param `conversation.item.delete`); provider
+   errors for `response.cancel`, `conversation.item.truncate` and
+   `input_audio_buffer.speech_stopped` are swallowed because they only come from those
+   races and the relay already acted on the intent.
 3. Streams audio both ways untouched (`input_audio_buffer.append`, audio deltas).
 4. When the model calls `ask_hermes`, the relay answers it: it calls Hermes
    (`/p/<hermes_profile>/v1/chat/completions`) and returns the result as
