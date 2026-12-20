@@ -42,6 +42,7 @@ Browser (LAN web page)  ──WebSocket──►  hermes-openrouter-live-voice s
 - [Configuration reference](#configuration-reference)
 - [Switching voice models](#switching-voice-models)
 - [Choosing a voice model (cost table)](#choosing-a-voice-model-cost-table)
+- [Use it inside the Hermes desktop app (plugin)](#use-it-inside-the-hermes-desktop-app-plugin)
 - [Troubleshooting](#troubleshooting)
 - [Security](#security)
 - [Development](#development)
@@ -224,6 +225,18 @@ Things that affect your bill:
 - Each session places a **$0.50 spend hold**.
 - The Hermes profile's own model usage (the actual agent work) is billed wherever that profile's model is billed.
 
+## Use it inside the Hermes desktop app (plugin)
+
+Hermes' built-in live voice engines are a fixed set (`gpt-live`, `grok-live`, `gemini-live`,
+`elevenlabs-live`) and cannot be pointed at OpenRouter. So instead of replacing the native engine, this
+repository ships a small **desktop plugin** that embeds the sidecar's web client in the app window: a
+"Live Voice" page with a sidebar entry and a ⌘K command. The app's native voice button is unaffected and stays
+on chained mode (with OpenRouter TTS).
+
+Install: copy [`desktop-plugin/hermes-live-voice/`](desktop-plugin/hermes-live-voice/) into
+`~/.hermes/desktop-plugins/`, run ⌘K → **Reload desktop plugins**, open **Live Voice** and set the sidecar
+URL. Full instructions: [desktop-plugin/README.md](desktop-plugin/README.md).
+
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
@@ -288,6 +301,7 @@ sidecar/pipeline.py   per-connection orchestration + barge-in logic
 sidecar/config.py     persona YAML + env resolution
 sidecar/main.py       FastAPI app: /, /ws, /api/personas, /api/realtime-models, /healthz
 client/               vanilla JS web client (AudioWorklet capture, scheduled playback)
+desktop-plugin/       Hermes desktop app plugin: embeds the web client as a "Live Voice" page
 scripts/probe.py      standalone OpenRouter realtime smoke probe
 ```
 
