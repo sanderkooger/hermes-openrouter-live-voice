@@ -236,9 +236,9 @@ Home Assistant Assist pipeline — same voice, same key, one service:
 - `POST /api/stt?persona=assistant` — a WAV body → `{"text": "..."}`. Default model
   `openai/whisper-1`; override with `stt_model:`.
 
-`python -m sidecar.wyoming_bridge --persona assistant --port 10300` speaks the Wyoming
+`python -m sidecar.wyoming_bridge --persona assistant --port 10310` speaks the Wyoming
 protocol in front of those two endpoints (package `wyoming`, already a dependency).
-In Home Assistant add a **Wyoming** integration pointed at `<host>:10300`: it shows
+In Home Assistant add a **Wyoming** integration pointed at `<host>:10310`: it shows
 up as `stt.*` and `tts.*` entities you can select in an Assist pipeline. Run one
 bridge process per persona.
 

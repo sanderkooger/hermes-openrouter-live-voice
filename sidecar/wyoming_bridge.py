@@ -8,7 +8,7 @@ place.
 
 Usage (one process per persona):
 
-    python -m sidecar.wyoming_bridge --persona assistant --port 10300 \
+    python -m sidecar.wyoming_bridge --persona assistant --port 10310 \
         --sidecar-url http://127.0.0.1:8787
 """
 
@@ -172,7 +172,7 @@ class BridgeHandler(AsyncEventHandler):
         await self.write_event(Transcript(text=text).event())
 
 
-async def serve(sidecar_url: str, persona: str, host: str = "0.0.0.0", port: int = 10300, *,
+async def serve(sidecar_url: str, persona: str, host: str = "0.0.0.0", port: int = 10310, *,
                 voice: str | None = None, languages: list[str] | None = None,
                 client: httpx.AsyncClient | None = None) -> None:
     info = build_info(persona, voice, languages)
@@ -195,7 +195,7 @@ async def serve(sidecar_url: str, persona: str, host: str = "0.0.0.0", port: int
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Wyoming STT/TTS bridge for a Hermes live-voice persona")
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=10300)
+    parser.add_argument("--port", type=int, default=10310)
     parser.add_argument("--sidecar-url", default="http://127.0.0.1:8787")
     parser.add_argument("--persona", required=True)
     parser.add_argument("--voice", default=None, help="voice description shown in Home Assistant")
