@@ -1,3 +1,4 @@
-"""hermes-voice sidecar: realtime voice for Hermes Agent profiles via OpenRouter Realtime."""
+"""hermes-openrouter-live-voice sidecar: realtime voice for Hermes Agent profiles via OpenRouter Realtime."""
 
-__version__ = "0.1.0"
+APP_NAME = "hermes-openrouter-live-voice"
+__version__ = "0.2.0"

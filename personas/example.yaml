@@ -12,12 +12,24 @@ name: assistant
 # Shown in the web UI.
 display_name: "Assistant"
 
-# OpenRouter realtime model slug. Must support function calling for ask_hermes
-# to work (NOT google/gemini-live-* or meta/muse-*). See the cost table in README.md.
-voice_model: fish-audio/realtime-1-mini
+# Voice models this persona can use. The first entry is the default unless `voice_model`
+# names another one. Pick one in the web UI (model picker) or with /ws?model=<slug>.
+# Voice names are model specific, so each entry carries its own `voice`
+# (leave it out to use the model's default voice). `label` and `notes` are for the UI.
+# The model must support function calling for ask_hermes to work
+# (NOT google/gemini-live-* or meta/muse-*). See the cost table in README.md.
+models:
+  - slug: fish-audio/realtime-1-mini
+    label: "Fish Realtime 1 Mini ($1.20/h)"
+    voice: reese
+  - slug: qwen/qwen-audio-3.1-realtime-flash
+    label: "Qwen Audio Realtime Flash (token priced)"
+    # voice: <a voice name valid for this model>
 
-# Voice name. Model specific — check the model's page on OpenRouter.
-voice: reese
+# Single-model shorthand (instead of `models:`), or — together with `models:` — the
+# slug of the entry to use by default:
+# voice_model: fish-audio/realtime-1-mini
+# voice: reese
 
 # System prompt for the *voice* model. It is only the mouth and ears: keep it short,
 # and make it hand real work to the agent through the ask_hermes tool.

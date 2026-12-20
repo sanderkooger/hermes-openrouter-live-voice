@@ -19,14 +19,14 @@ from sidecar.main import RedactingFilter, create_app, origin_allowed, redact
 from sidecar.realtime import RealtimeConnection, UpstreamConnectError
 
 from .fakes import B64, PCM, FakeUpstream, fake_realtime_server, wait_for
-from .test_config import ENV, GOOD
+from .test_config import ENV, GOOD, MULTI
 
 ROOT = Path(__file__).resolve().parent.parent
 OR_KEY, HERMES_KEY = ENV["OPENROUTER_API_KEY_ASSISTANT"], ENV["HERMES_API_KEY_ASSISTANT"]
 
 
-def make_app(tmp_path: Path, upstream_factory=None, hermes=None, **settings):
-    (tmp_path / "assistant.yaml").write_text(GOOD, encoding="utf-8")
+def make_app(tmp_path: Path, upstream_factory=None, hermes=None, persona_yaml: str = GOOD, **settings):
+    (tmp_path / "assistant.yaml").write_text(persona_yaml, encoding="utf-8")
     (tmp_path / "broken.yaml").write_text(GOOD.replace("name: assistant", "name: nokey"), encoding="utf-8")
     cfg = Settings(personas_dir=tmp_path, hermes_api_base="http://hermes.test:8642", **settings)
     kwargs = {}
@@ -46,9 +46,14 @@ def test_healthz_and_personas_expose_no_secrets(tmp_path: Path) -> None:
         assert body["active_sessions"] == 0
 
         personas = client.get("/api/personas").json()
-        assert personas[0] == {"name": "assistant", "display_name": "Assistant",
-                               "voice_model": "fish-audio/realtime-1-mini", "delegate_tool": "ask_hermes",
-                               "available": True, "default": True}
+        first = dict(personas[0])
+        assert first.pop("models") == [{
+            "slug": "fish-audio/realtime-1-mini", "label": "fish-audio/realtime-1-mini", "voice": "reese",
+            "voices": [], "notes": None, "default": True, "tools_supported": True}]
+        assert first == {"name": "assistant", "display_name": "Assistant",
+                         "voice_model": "fish-audio/realtime-1-mini", "delegate_tool": "ask_hermes",
+                         "available": True, "default": True, "allow_adhoc": False}
+        assert personas[1]["models"] == [] and personas[1]["allow_adhoc"] is False
         assert personas[1]["available"] is False and "API_KEY_NOKEY" in personas[1]["problem"]
         blob = health.text + json.dumps(personas)
         assert OR_KEY not in blob and HERMES_KEY not in blob and "You are the voice" not in blob
@@ -56,7 +61,7 @@ def test_healthz_and_personas_expose_no_secrets(tmp_path: Path) -> None:
 
 def test_static_client_is_served(tmp_path: Path) -> None:
     with TestClient(make_app(tmp_path)) as client:
-        assert "Hermes Voice" in client.get("/").text
+        assert "Hermes OpenRouter Live Voice" in client.get("/").text
         assert client.get("/app.js").status_code == 200
         assert "registerProcessor" in client.get("/worklet.js").text
         assert client.get("/docs").status_code == 404
@@ -91,12 +96,12 @@ def test_origin_rules() -> None:
 
 
 def test_ws_upstream_403_is_reported_helpfully(tmp_path: Path) -> None:
-    async def factory(persona, settings):
+    async def factory(persona, settings, model):
         raise UpstreamConnectError("handshake rejected", 403)
 
     with TestClient(make_app(tmp_path, factory)) as client:
         with client.websocket_connect("/ws?persona=assistant") as ws:
-            assert ws.receive_json() == {"type": "state", "state": "connecting"}
+            assert ws.receive_json() == {"type": "state", "state": "connecting", "model": "fish-audio/realtime-1-mini", "tools": True}
             message = ws.receive_json()
             assert message["fatal"] and "Realtime access" in message["message"]
         assert client.get("/healthz").json()["active_sessions"] == 0
@@ -106,7 +111,7 @@ def test_ws_full_voice_round_trip_with_delegate(tmp_path: Path) -> None:
     upstreams: list[FakeUpstream] = []
     hermes_requests: list[httpx.Request] = []
 
-    async def factory(persona, settings):
+    async def factory(persona, settings, model):
         assert persona.openrouter_api_key.get_secret_value() == OR_KEY
         upstreams.append(FakeUpstream())
         return upstreams[-1]
@@ -118,7 +123,7 @@ def test_ws_full_voice_round_trip_with_delegate(tmp_path: Path) -> None:
 
     with TestClient(make_app(tmp_path, factory, hermes)) as client:
         with client.websocket_connect("/ws?persona=assistant") as ws:
-            assert ws.receive_json() == {"type": "state", "state": "connecting"}
+            assert ws.receive_json() == {"type": "state", "state": "connecting", "model": "fish-audio/realtime-1-mini", "tools": True}
             up = upstreams[0]
             up.feed({"type": "session.updated", "session": {}})
             assert ws.receive_json() == {"type": "state", "state": "ready"}
@@ -161,7 +166,7 @@ def test_ws_full_voice_round_trip_with_delegate(tmp_path: Path) -> None:
 
 
 def test_ws_session_limit(tmp_path: Path) -> None:
-    async def factory(persona, settings):
+    async def factory(persona, settings, model):
         return FakeUpstream()
 
     with TestClient(make_app(tmp_path, factory, max_sessions=1)) as client:
@@ -178,6 +183,181 @@ def test_redaction() -> None:
     record = logging.LogRecord("x", logging.INFO, "f", 1, "hdr %s", ("Bearer s3cr3t-token",), None)
     RedactingFilter().filter(record)
     assert "s3cr3t-token" not in record.getMessage()
+
+
+# ---- model switching -------------------------------------------------------
+
+def recording_factory(log: list):
+    async def factory(persona, settings, model):
+        up = FakeUpstream()
+        log.append((model, up))
+        return up
+    return factory
+
+
+def connect_once(client: TestClient, query: str, log: list) -> tuple[dict, dict | None]:
+    """Open /ws, return (first event, session.update sent upstream or None)."""
+    before = len(log)
+    with client.websocket_connect(f"/ws?{query}") as ws:
+        first = ws.receive_json()
+        if first["type"] == "error":
+            return first, None
+        up = log[before][1]
+        up.feed({"type": "session.updated", "session": {}})
+        assert ws.receive_json() == {"type": "state", "state": "ready"}
+        return first, up.sent[0]["session"]
+
+
+def test_personas_endpoint_lists_models(tmp_path: Path) -> None:
+    with TestClient(make_app(tmp_path, persona_yaml=MULTI, allow_adhoc_models=True)) as client:
+        persona = client.get("/api/personas").json()[0]
+    assert persona["voice_model"] == "qwen/qwen-audio-3.1-realtime-flash" and persona["allow_adhoc"] is True
+    assert persona["delegate_tool"] == "ask_hermes"
+    assert [(m["slug"], m["label"], m["voice"], m["default"], m["tools_supported"]) for m in persona["models"]] == [
+        ("fish-audio/realtime-1-mini", "Fish Mini", "reese", False, True),
+        ("qwen/qwen-audio-3.1-realtime-flash", "qwen/qwen-audio-3.1-realtime-flash", "cherry", True, True),
+        ("google/gemini-live-1", "Gemini", "fallback", False, False),
+    ]
+    blob = json.dumps(persona)
+    assert OR_KEY not in blob and HERMES_KEY not in blob and "You are the voice" not in blob
+
+
+def test_ws_model_param_selects_model_voice_and_tools(tmp_path: Path) -> None:
+    log: list = []
+    with TestClient(make_app(tmp_path, recording_factory(log), persona_yaml=MULTI)) as client:
+        # no model -> persona default
+        first, session = connect_once(client, "persona=assistant", log)
+        assert first == {"type": "state", "state": "connecting",
+                         "model": "qwen/qwen-audio-3.1-realtime-flash", "tools": True}
+        assert log[-1][0] == "qwen/qwen-audio-3.1-realtime-flash"
+        assert session["audio"]["output"]["voice"] == "cherry" and session["tools"][0]["name"] == "ask_hermes"
+
+        # configured, non-default model -> its own voice
+        first, session = connect_once(client, "persona=assistant&model=fish-audio/realtime-1-mini", log)
+        assert first["model"] == log[-1][0] == "fish-audio/realtime-1-mini"
+        assert session["audio"]["output"]["voice"] == "reese"
+
+        # explicit safe voice wins; unsafe voice falls back to the entry's voice
+        _, session = connect_once(client, "persona=assistant&model=fish-audio/realtime-1-mini&voice=nova", log)
+        assert session["audio"]["output"]["voice"] == "nova"
+        _, session = connect_once(client, "persona=assistant&model=fish-audio/realtime-1-mini&voice=a%20b%22%7D", log)
+        assert session["audio"]["output"]["voice"] == "reese"
+
+        # model without function calling: delegate tool is NOT registered
+        first, session = connect_once(client, "persona=assistant&model=google/gemini-live-1", log)
+        assert first["tools"] is False and log[-1][0] == "google/gemini-live-1"
+        assert "tools" not in session and "tool_choice" not in session
+        assert session["audio"]["output"]["voice"] == "fallback"
+
+
+def test_ws_rejects_unconfigured_model_when_adhoc_is_off(tmp_path: Path) -> None:
+    log: list = []
+    with TestClient(make_app(tmp_path, recording_factory(log), persona_yaml=MULTI)) as client:
+        first, _ = connect_once(client, "persona=assistant&model=openai/gpt-realtime-2.1", log)
+        assert first == {"type": "error", "fatal": True,
+                         "message": "Model openai/gpt-realtime-2.1 is not configured for persona assistant."}
+        first, _ = connect_once(client, "persona=assistant&model=%3Cscript%3E", log)
+        assert first["type"] == "error" and "<script>" not in first["message"]
+        assert log == []  # nothing was ever opened upstream
+        assert client.get("/healthz").json()["active_sessions"] == 0
+
+
+def test_ws_adhoc_models_when_enabled(tmp_path: Path) -> None:
+    log: list = []
+    with TestClient(make_app(tmp_path, recording_factory(log), persona_yaml=MULTI,
+                             allow_adhoc_models=True)) as client:
+        first, session = connect_once(client, "persona=assistant&model=openai/gpt-realtime-2.1", log)
+        assert first["model"] == log[-1][0] == "openai/gpt-realtime-2.1" and first["tools"] is True
+        assert "voice" not in session["audio"]["output"]  # no configured voice is inherited
+        _, session = connect_once(client, "persona=assistant&model=openai/gpt-realtime-2.1&voice=marin", log)
+        assert session["audio"]["output"]["voice"] == "marin"
+        first, session = connect_once(client, "persona=assistant&model=meta/muse-realtime-voice-1.0", log)
+        assert first["tools"] is False and "tools" not in session
+        opened = len(log)
+        for bad in ("noslash", "a/b%3Fx%3D1", "a/b%26model%3Dc/d", "/x"):
+            first, _ = connect_once(client, f"persona=assistant&model={bad}", log)
+            assert first["type"] == "error" and "Invalid model slug" in first["message"]
+        assert len(log) == opened
+
+
+# ---- /api/realtime-models --------------------------------------------------
+
+def models_app(tmp_path: Path, handler, **settings):
+    return make_app(tmp_path, hermes=handler, **settings)
+
+
+def test_realtime_models_proxy_uses_persona_key_and_caches(tmp_path: Path) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"data": [
+            {"id": "fish-audio/realtime-1-mini", "name": "Fish Mini", "pricing": {"per_hour": "1.20"},
+             "secret_internal": "x"},
+            {"id": "google/gemini-live-1"},
+            {"id": "not a slug"}, {"nope": 1}, "meta/muse-realtime-voice-1.0",
+            {"id": "fish-audio/realtime-1-mini"},
+        ]})
+
+    with TestClient(models_app(tmp_path, handler, realtime_url="wss://or.test/api/alpha/realtime")) as client:
+        res = client.get("/api/realtime-models?persona=assistant")
+        assert res.status_code == 200
+        assert res.json() == {"cached": False, "data": [
+            {"id": "fish-audio/realtime-1-mini", "name": "Fish Mini", "pricing": {"per_hour": "1.20"},
+             "tools_supported": True},
+            {"id": "google/gemini-live-1", "name": "google/gemini-live-1", "pricing": None,
+             "tools_supported": False},
+            {"id": "meta/muse-realtime-voice-1.0", "name": "meta/muse-realtime-voice-1.0", "pricing": None,
+             "tools_supported": False},
+        ]}
+        again = client.get("/api/realtime-models?persona=assistant")
+        assert again.json()["cached"] is True and again.json()["data"] == res.json()["data"]
+        assert OR_KEY not in res.text + again.text
+
+    assert len(calls) == 1
+    assert str(calls[0].url) == "https://or.test/api/alpha/realtime/models"
+    assert calls[0].method == "GET" and calls[0].headers["authorization"] == f"Bearer {OR_KEY}"
+
+
+def test_realtime_models_only_for_registered_personas(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("must not call OpenRouter")
+
+    with TestClient(models_app(tmp_path, handler)) as client:
+        for query in ("", "?persona=nope", "?persona=nokey", "?persona=https://evil.example/"):
+            res = client.get("/api/realtime-models" + query)
+            assert res.status_code == 404 and res.json() == {"error": "Unknown persona."}
+
+
+@pytest.mark.parametrize("kind", ["401", "500", "network", "html", "shape"])
+def test_realtime_models_failures_are_502_without_key_and_not_cached(tmp_path: Path, kind: str) -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) > 1:
+            return httpx.Response(200, json=["a/b"])
+        if kind == "network":
+            raise httpx.ConnectError(f"boom {request.headers['authorization']}", request=request)
+        if kind == "html":
+            return httpx.Response(200, text="<html>")
+        if kind == "shape":
+            return httpx.Response(200, json={"unexpected": True})
+        return httpx.Response(int(kind), json={"error": {"message": f"bad key {request.headers['authorization']}"}})
+
+    with TestClient(models_app(tmp_path, handler)) as client:
+        res = client.get("/api/realtime-models?persona=assistant")
+        assert res.status_code == 502 and isinstance(res.json()["error"], str)
+        assert OR_KEY not in res.text and "Bearer" not in res.text
+        # a failure is not cached: the next call goes upstream again and succeeds
+        ok = client.get("/api/realtime-models?persona=assistant")
+        assert ok.status_code == 200 and ok.json()["data"][0]["id"] == "a/b"
+
+
+def test_realtime_models_url_derivation() -> None:
+    assert Settings().realtime_models_url == "https://openrouter.ai/api/alpha/realtime/models"
+    assert (Settings(realtime_url="ws://127.0.0.1:9/whatever/realtime").realtime_models_url
+            == "http://127.0.0.1:9/api/alpha/realtime/models")
 
 
 # ---- the real WebSocket client against a loopback fake model ---------------

@@ -31,7 +31,7 @@ log = logging.getLogger(__name__)
 # The websockets library logs the full opening handshake — including the
 # Authorization header — at DEBUG. Give it a dedicated logger pinned to WARNING so
 # the API key cannot reach the logs whatever the application's log level is.
-_ws_log = logging.getLogger("hermes_voice.upstream_ws")
+_ws_log = logging.getLogger("hermes_live_voice.upstream_ws")
 _ws_log.setLevel(logging.WARNING)
 
 SAMPLE_RATE = 24_000

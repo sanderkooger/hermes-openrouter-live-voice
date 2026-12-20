@@ -4,7 +4,7 @@
 
 ```
 ┌────────────────────────┐        ┌──────────────────────────────────────────┐        ┌───────────────────────┐
-│ Browser (client/)      │        │ hermes-voice sidecar (sidecar/)          │        │ OpenRouter Realtime   │
+│ Browser (client/)      │        │ sidecar (sidecar/), Docker, Python       │        │ OpenRouter Realtime   │
 │                        │  WS    │                                          │  WS    │ (alpha)               │
 │ mic → AudioWorklet     │ /ws    │  main.py      FastAPI, /ws endpoint      │        │ speech-to-speech      │
 │   resample → PCM16 24k ├───────►│  pipeline.py  VoiceSession  ─────────────┼───────►│ model: server VAD,    │
@@ -44,6 +44,38 @@ There are two layers, deliberately kept apart:
       `response.create`, and the model speaks the answer.
 6. The `X-Hermes-Session-Id` response header is remembered for this connection and sent with the next delegate
    call, so the Hermes profile sees one continuous conversation.
+
+## Model selection
+
+A persona is not tied to one voice model. The model is bound when a voice session opens and stays fixed for that
+session (the upstream WebSocket URL carries it), so switching means reconnecting.
+
+```
+persona YAML                      GET /api/personas                 WS /ws?persona=…&model=…&voice=…
+ models: [a, b, c]   ──load──►    models: [{slug,label,voice,  ──►  Persona.select_model(model, voice,
+ voice_model: b                    default,tools_supported}]  UI      allow_adhoc=ALLOW_ADHOC_MODELS)
+                                                              pick            │
+                                                                              ▼ ModelChoice(slug, voice)
+        upstream URL ?model=<slug>  ◄── quirks_for(slug) ──►  session.update (voice, tools or no tools)
+```
+
+1. **Load.** `config.py` resolves `voice_model` / `voice` / `models` into an ordered tuple of `ModelChoice`s with
+   exactly one default. `Persona.voice_model` and `Persona.voice` always mean "the default choice".
+2. **Offer.** `/api/personas` lists the choices; the web client fills its model picker from them. With
+   `ALLOW_ADHOC_MODELS`, the client can also load every realtime model of the account through
+   `/api/realtime-models` (a key-holding server-side proxy).
+3. **Select.** `/ws` calls `Persona.select_model()`: no `model` → default; a configured slug → that entry; any
+   other slug → rejected, unless ad-hoc models are enabled and the slug is well formed. A rejection is reported
+   to the browser and the socket closes before anything is opened upstream — so nothing is billed.
+4. **Apply.** The chosen slug drives everything downstream: the upstream URL, `quirks_for(slug)`, the
+   `session.update` contents, and the log label.
+
+**Tool-capability gating.** `quirks_for(slug)` says whether the model can call functions. If it cannot
+(`google/gemini-live-*`, `meta/muse-*`), `session.update` is sent **without** the delegate tool, a warning is
+logged, and the browser is told (`"tools": false` in the first `state` event; the UI shows a note). Such a session
+is chat-only: the voice model has no path to Hermes. The same quirks decide whether `response.cancel` is sent on
+barge-in. Capability is a static table in `sidecar/realtime.py` — OpenRouter does not report it — so an unknown
+model is assumed tool-capable; `scripts/probe.py <slug>` tells you for sure.
 
 ## Barge-in mechanics
 
@@ -102,7 +134,7 @@ covered by `tests/test_protocol.py`.
 
 ## Wire protocol (browser ⇄ sidecar)
 
-`WS /ws?persona=<name>`
+`WS /ws?persona=<name>[&model=<slug>][&voice=<name>]`
 
 **Binary frames** are raw PCM16, little endian, mono, 24 kHz — in both directions. Microphone audio goes up,
 model audio comes down. No header, no framing: every frame is a whole number of samples.
@@ -111,7 +143,7 @@ model audio comes down. No header, no framing: every frame is a whole number of 
 
 | Event | Meaning |
 |---|---|
-| `{"type":"state","state":"connecting"\|"ready"\|"responding"\|"working"\|"listening"}` | Coarse status for the UI. `response.done` adds `response_status`. |
+| `{"type":"state","state":"connecting"\|"ready"\|"responding"\|"working"\|"listening"}` | Coarse status for the UI. The first one (`connecting`) carries `model` (the slug in use) and `tools` (whether the delegate tool is available). `response.done` adds `response_status`. |
 | `{"type":"speech_started"}` | **Barge-in. The client must stop and flush playback immediately.** |
 | `{"type":"speech_stopped"}` | The user stopped speaking; a response is coming. |
 | `{"type":"transcript","role":"user"\|"assistant","text":"…","final":false}` | Transcript delta (append). With `final: true`, `text` is the complete utterance and replaces the deltas. |
@@ -142,25 +174,32 @@ The cost of the chosen design is that a second (small) model sits in the convers
 making it a thin voice: its instructions send anything substantive through `ask_hermes`, so the Hermes profile
 stays the single source of knowledge and action.
 
-### Why a direct protocol implementation instead of pipecat
+### Why a direct protocol implementation instead of a voice framework
 
-[`pipecat-ai`](https://github.com/pipecat-ai/pipecat) was evaluated, since its `OpenAIRealtimeLLMService` accepts
-a custom `base_url`. The direct implementation was chosen because it has fewer moving parts:
+hermes-openrouter-live-voice implements the OpenRouter Realtime protocol (OpenAI Realtime GA event schema) directly, on top of
+`fastapi`, `uvicorn`, `websockets`, `httpx`, `pyyaml` and `pydantic`.
 
-- **Browser transport.** Pipecat's browser story is its client SDKs (npm packages, a bundler) over WebRTC or a
-  protobuf-framed WebSocket. This project's client is two static files with no build step.
-- **Dependency weight.** `pipecat-ai` 1.19's *core* requirements include `numpy`, `onnxruntime`, `Pillow`,
-  `soundfile`, `openai`, `aiohttp`, `protobuf` and more — hundreds of megabytes for an image that only needs to
-  relay audio frames. hermes-voice needs `fastapi`, `uvicorn`, `websockets`, `httpx`, `pyyaml`, `pydantic`.
-- **Alpha API with per-model quirks.** OpenRouter Realtime is new and its models deviate from the GA schema in
-  small ways (see [configuration.md](configuration.md#model-quirks)). Owning a few hundred lines of protocol code makes
-  those easy to see, handle and test, instead of working around a framework's assumptions about OpenAI.
-- **The job is small.** No local VAD, no audio processing, no pipeline of processors — just a bridge with a tool
-  call in the middle.
+The OpenRouter realtime docs name two framework routes as alternatives:
+[`pipecat-ai`](https://github.com/pipecat-ai/pipecat) (its `OpenAIRealtimeLLMService` with a custom `base_url`)
+and LiveKit Agents. Both were considered and not used, for these reasons:
+
+- **The job is small.** This service is an audio relay with one function call in the middle. It needs no local
+  VAD, no audio processing and no pipeline of processors — the things a voice framework is for.
+- **Dependency weight.** The *core* requirements of `pipecat-ai` 1.19 (checked on PyPI) include `numpy`,
+  `onnxruntime`, `Pillow`, `soundfile` and `openai`. None of that is needed to forward PCM frames, and all of it
+  would end up in the image.
+- **Alpha API with per-model quirks.** OpenRouter Realtime models deviate from the GA schema in small ways (see
+  [configuration.md](configuration.md#model-quirks)). With a few hundred lines of our own protocol code those
+  deviations are visible, handled in one place and unit-tested.
+
+**What was not tested:** a pipecat integration was not attempted, and neither was LiveKit Agents. The decision
+rests on the dependency list and on how little this project needs, not on a measured comparison or on any
+finding about how well those frameworks work with OpenRouter. In particular, nothing here is a claim about what
+their browser transports require.
 
 The protocol module (`sidecar/realtime.py`) is isolated: pure functions for building and parsing events, plus a
-thin WebSocket wrapper. If pipecat (or anything else) becomes the better choice later, only that module and
-`pipeline.py` change.
+thin WebSocket wrapper. If a framework becomes the better choice later, only that module and `pipeline.py`
+change.
 
 ### Other choices
 

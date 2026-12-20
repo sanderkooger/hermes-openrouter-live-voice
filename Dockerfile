@@ -1,6 +1,11 @@
 # syntax=docker/dockerfile:1
 FROM python:3.13-slim
 
+LABEL org.opencontainers.image.title="hermes-openrouter-live-voice" \
+      org.opencontainers.image.description="Realtime, interruptible voice for Hermes Agent profiles via OpenRouter Realtime" \
+      org.opencontainers.image.source="https://github.com/sanderkooger/hermes-openrouter-live-voice" \
+      org.opencontainers.image.licenses="MIT"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \

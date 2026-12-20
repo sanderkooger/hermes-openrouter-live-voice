@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <title>Hermes Voice</title>
+  <title>Hermes OpenRouter Live Voice</title>
   <style>
     :root { --bg:#0f1115; --panel:#181b22; --text:#e7e9ee; --muted:#8a90a0; --accent:#5b9dff;
             --danger:#ff6b6b; --ok:#4cd08a; --border:#272b36; }
@@ -29,6 +29,9 @@
              font-weight:600; min-width:120px; }
     button.live { background:var(--danger); border-color:var(--danger); }
     button:disabled { opacity:.5; cursor:not-allowed; }
+    #voiceSel { flex:0 1 130px; min-width:100px; }
+    .opt { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:.85rem; margin-top:10px; }
+    .opt[hidden], select[hidden] { display:none; }
     #status { color:var(--muted); font-size:.9rem; display:flex; align-items:center; gap:8px; margin-top:10px; }
     #dot { width:10px; height:10px; border-radius:50%; background:var(--muted); flex:none; }
     #dot.on { background:var(--ok); } #dot.busy { background:var(--accent); } #dot.err { background:var(--danger); }
@@ -47,12 +50,17 @@
 </head>
 <body>
   <main>
-    <h1>Hermes Voice <small id="model"></small></h1>
+    <h1>Hermes OpenRouter Live Voice <small id="model"></small></h1>
     <div class="panel">
       <div class="row">
         <select id="persona" aria-label="Persona" disabled><option>Loading…</option></select>
+        <select id="modelSel" aria-label="Voice model" title="Voice model" disabled></select>
+        <select id="voiceSel" aria-label="Voice" title="Voice" hidden></select>
         <button id="toggle" disabled>Connect</button>
       </div>
+      <label id="allModelsRow" class="opt" hidden>
+        <input type="checkbox" id="allModels"> Show all OpenRouter models
+      </label>
       <div id="status"><span id="dot"></span><span id="statusText">Loading personas…</span></div>
       <div id="meter" title="Microphone level"><div></div></div>
     </div>

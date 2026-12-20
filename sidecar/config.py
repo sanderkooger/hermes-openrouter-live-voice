@@ -14,9 +14,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator,
+)
 
 from .realtime import quirks_for
 
@@ -32,6 +35,17 @@ _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TOOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_VOICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def is_model_slug(value: str) -> bool:
+    """True for something shaped like an OpenRouter slug (``vendor/model``)."""
+    return bool(_MODEL_RE.match(value)) and "/" in value
+
+
+def is_safe_voice(value: str) -> bool:
+    return bool(_VOICE_RE.match(value))
 
 
 class ConfigError(ValueError):
@@ -53,6 +67,25 @@ def _usable_secret(value: str | None) -> str | None:
     return value
 
 
+class ModelEntry(BaseModel):
+    """One switchable voice model of a persona (an item of ``models:``)."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    slug: str
+    label: str | None = None
+    voice: str | None = None  # overrides the persona-level voice for this model
+    voices: list[str] | None = None  # optional: other voice names to offer in the UI
+    notes: str | None = None
+
+    @field_validator("slug")
+    @classmethod
+    def _check_slug(cls, v: str) -> str:
+        if not is_model_slug(v):
+            raise ValueError("must be an OpenRouter model slug like 'vendor/model'")
+        return v
+
+
 class PersonaFile(BaseModel):
     """Schema of a persona YAML file. Unknown keys are rejected to catch typos."""
 
@@ -60,8 +93,9 @@ class PersonaFile(BaseModel):
 
     name: str
     display_name: str | None = None
-    voice_model: str
+    voice_model: str | None = None  # required unless `models` is given
     voice: str | None = None
+    models: list[ModelEntry] | None = None
     instructions: str = Field(min_length=1)
     hermes_profile: str
     delegate_tool_name: str = "ask_hermes"
@@ -78,10 +112,26 @@ class PersonaFile(BaseModel):
 
     @field_validator("voice_model")
     @classmethod
-    def _check_model(cls, v: str) -> str:
-        if not _MODEL_RE.match(v) or "/" not in v:
+    def _check_model(cls, v: str | None) -> str | None:
+        if v is not None and not is_model_slug(v):
             raise ValueError("must be an OpenRouter model slug like 'vendor/model'")
         return v
+
+    @model_validator(mode="after")
+    def _check_models(self) -> PersonaFile:
+        if self.models is None:
+            if not self.voice_model:
+                raise ValueError("voice_model: required (or give a `models` list)")
+            return self
+        if not self.models:
+            raise ValueError("models: must contain at least one entry")
+        slugs = [m.slug for m in self.models]
+        dupes = sorted({s for s in slugs if slugs.count(s) > 1})
+        if dupes:
+            raise ValueError(f"models: duplicate slug {dupes[0]!r}")
+        if self.voice_model and self.voice_model not in slugs:
+            raise ValueError("voice_model: must be one of the slugs listed in `models`")
+        return self
 
     @field_validator("hermes_profile")
     @classmethod
@@ -99,13 +149,45 @@ class PersonaFile(BaseModel):
 
 
 @dataclass(frozen=True)
+class ModelChoice:
+    """A resolved voice model + voice, either configured on a persona or ad hoc."""
+
+    slug: str
+    label: str
+    voice: str | None
+    voices: tuple[str, ...] = ()
+    notes: str | None = None
+    default: bool = False
+    configured: bool = True
+
+    @property
+    def tools_supported(self) -> bool:
+        return quirks_for(self.slug).supports_tools
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "slug": self.slug,
+            "label": self.label,
+            "voice": self.voice,
+            "voices": list(self.voices),
+            "notes": self.notes,
+            "default": self.default,
+            "tools_supported": self.tools_supported,
+        }
+
+
+class ModelSelectionError(ValueError):
+    """The requested model may not be used with this persona. The message is user-facing."""
+
+
+@dataclass(frozen=True)
 class Persona:
     """A fully resolved, usable persona (config + secrets)."""
 
     name: str
     display_name: str
-    voice_model: str
-    voice: str | None
+    voice_model: str  # the default model's slug
+    voice: str | None  # the default model's voice
     instructions: str
     hermes_profile: str
     delegate_tool_name: str
@@ -113,10 +195,54 @@ class Persona:
     transcription_model: str | None
     openrouter_api_key: SecretStr = field(repr=False)
     hermes_api_key: SecretStr = field(repr=False)
+    models: tuple[ModelChoice, ...] = ()  # always >= 1 entry for a loaded persona
+
+    def __post_init__(self) -> None:
+        if not self.models:  # personas built without an explicit list get the single default
+            object.__setattr__(
+                self, "models",
+                (ModelChoice(self.voice_model, self.voice_model, self.voice, default=True),),
+            )
 
     @property
     def tools_supported(self) -> bool:
         return quirks_for(self.voice_model).supports_tools
+
+    @property
+    def default_model(self) -> ModelChoice:
+        return next((m for m in self.models if m.default), self.models[0])
+
+    def select_model(
+        self, model: str | None, voice: str | None = None, *, allow_adhoc: bool = False
+    ) -> ModelChoice:
+        """Pick the model for one voice session (``/ws?model=...&voice=...``).
+
+        * no ``model`` -> the persona default;
+        * a configured slug -> that entry;
+        * anything else -> only with ``allow_adhoc`` and a well-formed slug.
+
+        An explicit ``voice`` wins if it looks like a voice name; otherwise the entry's
+        own voice is used. Ad-hoc models never inherit a configured voice, because voice
+        names are model specific (no voice = the model's default voice).
+        """
+        model = (model or "").strip()
+        voice = (voice or "").strip()
+        explicit_voice = voice if voice and is_safe_voice(voice) else None
+        if not model:
+            choice = self.default_model
+        else:
+            choice = next((m for m in self.models if m.slug == model), None)
+        if choice is not None:
+            if explicit_voice and explicit_voice != choice.voice:
+                return ModelChoice(choice.slug, choice.label, explicit_voice, choice.voices,
+                                   choice.notes, choice.default)
+            return choice
+        shown = model if is_model_slug(model) else "(invalid slug)"
+        if not allow_adhoc:
+            raise ModelSelectionError(f"Model {shown} is not configured for persona {self.name}.")
+        if not is_model_slug(model):
+            raise ModelSelectionError("Invalid model slug (expected 'vendor/model').")
+        return ModelChoice(model, model, explicit_voice, configured=False)
 
     def public(self) -> dict[str, Any]:
         """Browser-safe description. Never contains secrets or instructions."""
@@ -126,6 +252,7 @@ class Persona:
             "voice_model": self.voice_model,
             "delegate_tool": self.delegate_tool_name if self.tools_supported else None,
             "available": True,
+            "models": [m.public() for m in self.models],
         }
 
 
@@ -146,6 +273,7 @@ class PersonaProblem:
             "voice_model": self.voice_model,
             "delegate_tool": None,
             "available": False,
+            "models": [],
             "problem": self.problem,
         }
 
@@ -161,11 +289,12 @@ class PersonaRegistry:
     def problem_for(self, name: str) -> PersonaProblem | None:
         return next((p for p in self.problems if p.name == name), None)
 
-    def public_list(self, default: str | None = None) -> list[dict[str, Any]]:
+    def public_list(self, default: str | None = None, allow_adhoc: bool = False) -> list[dict[str, Any]]:
         items = [p.public() for p in self.personas.values()]
         items += [p.public() for p in self.problems]
         for item in items:
             item["default"] = bool(default) and item["name"] == default and item["available"]
+            item["allow_adhoc"] = allow_adhoc and item["available"]
         return items
 
 
@@ -175,6 +304,28 @@ def _format_validation_error(exc: ValidationError) -> str:
         loc = ".".join(str(x) for x in err["loc"]) or "(file)"
         parts.append(f"{loc}: {err['msg']}")
     return "; ".join(parts)
+
+
+def resolve_models(spec: PersonaFile) -> tuple[ModelChoice, ...]:
+    """Turn ``voice_model``/``voice``/``models`` into the ordered list of choices.
+
+    Without ``models`` there is exactly one choice. With ``models`` the default is the
+    entry matching ``voice_model`` if given, else the first; an entry's ``voice``
+    (or the first of its ``voices``) overrides the persona-level ``voice``.
+    """
+    if spec.models is None:
+        assert spec.voice_model is not None  # guaranteed by PersonaFile validation
+        return (ModelChoice(spec.voice_model, spec.voice_model, spec.voice, default=True),)
+    default_slug = spec.voice_model or spec.models[0].slug
+    choices = []
+    for entry in spec.models:
+        voices = tuple(v for v in (entry.voices or []) if v)
+        voice = entry.voice or (voices[0] if voices else None) or spec.voice
+        if entry.voice and entry.voice not in voices and voices:
+            voices = (entry.voice, *voices)
+        choices.append(ModelChoice(entry.slug, entry.label or entry.slug, voice, voices,
+                                   entry.notes, default=entry.slug == default_slug))
+    return tuple(choices)
 
 
 def resolve_persona(spec: PersonaFile, env: Mapping[str, str]) -> Persona:
@@ -190,11 +341,14 @@ def resolve_persona(spec: PersonaFile, env: Mapping[str, str]) -> Persona:
     hermes_key = _usable_secret(env.get(f"HERMES_API_KEY_{suffix}"))
     if not hermes_key:
         raise ValueError(f"HERMES_API_KEY_{suffix} is not set")
+    models = resolve_models(spec)
+    default = next(m for m in models if m.default)
     return Persona(
         name=spec.name,
         display_name=spec.display_name or spec.name.replace("_", " ").replace("-", " ").title(),
-        voice_model=spec.voice_model,
-        voice=spec.voice,
+        voice_model=default.slug,
+        voice=default.voice,
+        models=models,
         instructions=spec.instructions,
         hermes_profile=spec.hermes_profile,
         delegate_tool_name=spec.delegate_tool_name,
@@ -247,14 +401,16 @@ def load_personas(directory: str | Path, env: Mapping[str, str] | None = None) -
             persona = resolve_persona(spec, env)
         except ValueError as exc:
             registry.problems.append(
-                PersonaProblem(spec.name, path.name, str(exc), spec.display_name, spec.voice_model)
+                PersonaProblem(spec.name, path.name, str(exc), spec.display_name,
+                               resolve_models(spec)[0].slug if not spec.voice_model else spec.voice_model)
             )
             continue
-        if not persona.tools_supported:
-            log.warning(
-                "persona %s: model %s does not support function calling; %s is disabled",
-                persona.name, persona.voice_model, persona.delegate_tool_name,
-            )
+        for choice in persona.models:
+            if not choice.tools_supported:
+                log.warning(
+                    "persona %s: model %s does not support function calling; %s is disabled with it",
+                    persona.name, choice.slug, persona.delegate_tool_name,
+                )
         registry.personas[persona.name] = persona
 
     for problem in registry.problems:
@@ -294,7 +450,15 @@ class Settings:
     default_persona: str | None = None
     max_sessions: int = DEFAULT_MAX_SESSIONS
     allowed_origins: frozenset[str] = frozenset()
+    allow_adhoc_models: bool = False
     log_level: str = "INFO"
+
+    @property
+    def realtime_models_url(self) -> str:
+        """HTTPS URL of OpenRouter's realtime model list, derived from ``realtime_url``."""
+        parts = urlsplit(self.realtime_url)
+        scheme = "https" if parts.scheme == "wss" else "http"
+        return f"{scheme}://{parts.netloc}/api/alpha/realtime/models"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -318,5 +482,6 @@ class Settings:
             default_persona=(env.get("DEFAULT_PERSONA") or "").strip() or None,
             max_sessions=_int_env(env, "MAX_SESSIONS", DEFAULT_MAX_SESSIONS, 1, 1000),
             allowed_origins=origins,
+            allow_adhoc_models=(env.get("ALLOW_ADHOC_MODELS") or "").strip().lower() in _TRUTHY,
             log_level=level,
         )

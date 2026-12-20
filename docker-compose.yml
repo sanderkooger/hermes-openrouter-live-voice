@@ -1,8 +1,8 @@
 services:
-  hermes-voice:
+  hermes-openrouter-live-voice:
     build: .
-    image: hermes-voice:local
-    container_name: hermes-voice
+    image: hermes-openrouter-live-voice:local
+    container_name: hermes-openrouter-live-voice
     restart: unless-stopped
     env_file: .env
     ports:

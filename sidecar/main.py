@@ -12,20 +12,24 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Query, WebSocket
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from . import __version__
-from .config import Persona, PersonaRegistry, Settings, load_personas
+from . import APP_NAME, __version__
+from .config import (
+    ModelSelectionError, Persona, PersonaRegistry, Settings, is_model_slug, load_personas,
+)
 from .delegate import HermesDelegate
 from .pipeline import Upstream, VoiceSession
-from .realtime import RealtimeConnection, UpstreamConnectError
+from .realtime import RealtimeConnection, UpstreamConnectError, quirks_for
 
-log = logging.getLogger("hermes_voice")
+log = logging.getLogger("hermes_live_voice")
 
-UpstreamFactory = Callable[[Persona, Settings], Awaitable[Upstream]]
+UpstreamFactory = Callable[[Persona, Settings, str], Awaitable[Upstream]]
+
+REALTIME_MODELS_TTL_S = 300.0
 
 _SECRET_RE = re.compile(r"(sk-or-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+|(Bearer\s+)[^\s\"',]+", re.IGNORECASE)
 
@@ -61,12 +65,44 @@ def configure_logging(level: str) -> None:
     logging.getLogger("uvicorn").setLevel(max(logging.INFO, logging.getLevelName(level)))
 
 
-async def open_openrouter(persona: Persona, settings: Settings) -> Upstream:
+async def open_openrouter(persona: Persona, settings: Settings, model: str) -> Upstream:
     return await RealtimeConnection.open(
         base_url=settings.realtime_url,
-        model=persona.voice_model,
+        model=model,
         api_key=persona.openrouter_api_key.get_secret_value(),
     )
+
+
+def normalise_realtime_models(payload: Any) -> list[dict[str, Any]]:
+    """Reduce OpenRouter's realtime model list to ``[{id, name, pricing, tools_supported}]``.
+
+    Tolerant about the envelope (``{"data": [...]}``, ``{"models": [...]}`` or a bare list)
+    and about items being objects or plain slug strings. Raises ``ValueError`` if no list is found.
+    """
+    items = payload
+    if isinstance(payload, dict):
+        items = payload.get("data", payload.get("models"))
+    if not isinstance(items, list):
+        raise ValueError("unexpected payload shape")
+    models: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("id") or item.get("slug")
+        if not isinstance(slug, str) or not is_model_slug(slug) or slug in seen:
+            continue
+        seen.add(slug)
+        name = item.get("name")
+        models.append({
+            "id": slug,
+            "name": name if isinstance(name, str) else slug,
+            "pricing": item.get("pricing") if isinstance(item.get("pricing"), dict) else None,
+            "tools_supported": quirks_for(slug).supports_tools,
+        })
+    return models
 
 
 def origin_allowed(origin: str | None, host: str | None, allowed: frozenset[str]) -> bool:
@@ -134,6 +170,7 @@ def create_app(
     registry = registry if registry is not None else load_personas(settings.personas_dir)
     started = time.monotonic()
     state: dict[str, Any] = {"sessions": 0, "http": http_client}
+    models_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -147,7 +184,7 @@ def create_app(
                 await state["http"].aclose()
                 state["http"] = None
 
-    app = FastAPI(title="hermes-voice", version=__version__, lifespan=lifespan,
+    app = FastAPI(title=APP_NAME, version=__version__, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.get("/healthz")
@@ -164,8 +201,45 @@ def create_app(
 
     @app.get("/api/personas")
     async def personas() -> JSONResponse:
-        return JSONResponse(registry.public_list(settings.default_persona),
-                            headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            registry.public_list(settings.default_persona, settings.allow_adhoc_models),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/realtime-models")
+    async def realtime_models(persona: str = Query(default="")) -> JSONResponse:
+        """Proxy OpenRouter's realtime model list with the persona's key (never an open proxy)."""
+        who = registry.get(persona)
+        if who is None:
+            return JSONResponse({"error": "Unknown persona."}, status_code=404)
+        headers = {"Cache-Control": "no-store"}
+        cached = models_cache.get(who.name)
+        if cached and time.monotonic() - cached[0] < REALTIME_MODELS_TTL_S:
+            return JSONResponse({"data": cached[1], "cached": True}, headers=headers)
+        try:
+            response = await state["http"].get(
+                settings.realtime_models_url,
+                headers={"Authorization": f"Bearer {who.openrouter_api_key.get_secret_value()}"},
+                timeout=10.0,
+            )
+        except httpx.HTTPError as exc:
+            log.warning("realtime model list for %s failed: %s", who.name, type(exc).__name__)
+            return JSONResponse({"error": "Could not reach OpenRouter."}, status_code=502, headers=headers)
+        if response.status_code != 200:
+            log.warning("realtime model list for %s: HTTP %d", who.name, response.status_code)
+            return JSONResponse(
+                {"error": f"OpenRouter answered HTTP {response.status_code}.",
+                 "upstream_status": response.status_code},
+                status_code=502, headers=headers,
+            )
+        try:
+            models = normalise_realtime_models(response.json())
+        except ValueError:
+            log.warning("realtime model list for %s: unexpected payload", who.name)
+            return JSONResponse({"error": "OpenRouter returned an unexpected model list."},
+                                status_code=502, headers=headers)
+        models_cache[who.name] = (time.monotonic(), models)
+        return JSONResponse({"data": models, "cached": False}, headers=headers)
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
@@ -183,6 +257,15 @@ def create_app(
             detail = f"Persona '{name}' is unavailable: {problem.problem}" if problem else "Unknown persona."
             await browser.fail(detail, 1008)
             return
+        try:
+            choice = persona.select_model(
+                ws.query_params.get("model"), ws.query_params.get("voice"),
+                allow_adhoc=settings.allow_adhoc_models,
+            )
+        except ModelSelectionError as exc:
+            await browser.fail(str(exc), 1008)
+            return
+        tools = choice.tools_supported
         if state["sessions"] >= settings.max_sessions:
             await browser.fail(f"Too many voice sessions (max {settings.max_sessions}).", 1013)
             return
@@ -192,14 +275,20 @@ def create_app(
         t0 = time.monotonic()
         upstream: Upstream | None = None
         try:
-            await browser.send_json({"type": "state", "state": "connecting"})
+            await browser.send_json(
+                {"type": "state", "state": "connecting", "model": choice.slug, "tools": tools}
+            )
             try:
-                upstream = await upstream_factory(persona, settings)
+                upstream = await upstream_factory(persona, settings, choice.slug)
             except UpstreamConnectError as exc:
                 log.warning("%s: upstream connect failed: %s", label, exc)
                 await browser.fail(exc.user_message())
                 return
-            log.info("%s: voice session started (model=%s)", label, persona.voice_model)
+            log.info("%s: voice session started (model=%s%s)", label, choice.slug,
+                     "" if choice.configured else ", ad hoc")
+            if not tools:
+                log.warning("%s: model %s does not support function calling; %s is disabled",
+                            label, choice.slug, persona.delegate_tool_name)
             session = VoiceSession(
                 upstream=upstream,
                 browser=browser,
@@ -210,9 +299,9 @@ def create_app(
                     api_key=persona.hermes_api_key.get_secret_value(),
                     timeout_s=persona.delegate_timeout_s,
                 ),
-                model=persona.voice_model,
+                model=choice.slug,
                 instructions=persona.instructions,
-                voice=persona.voice,
+                voice=choice.voice,
                 delegate_tool_name=persona.delegate_tool_name,
                 transcription_model=persona.transcription_model,
                 label=label,

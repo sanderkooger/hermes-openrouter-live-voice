@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from sidecar.config import ConfigError, Settings, env_suffix, load_personas
+from sidecar.config import ConfigError, ModelSelectionError, Settings, env_suffix, load_personas
 
 GOOD = """\
 name: assistant
@@ -13,6 +13,23 @@ voice_model: fish-audio/realtime-1-mini
 voice: reese
 instructions: |
   You are the voice. Call ask_hermes for real work.
+hermes_profile: assistant
+"""
+
+MULTI = """\
+name: assistant
+voice_model: qwen/qwen-audio-3.1-realtime-flash
+voice: fallback
+models:
+  - slug: fish-audio/realtime-1-mini
+    label: "Fish Mini"
+    voice: reese
+    notes: cheap
+  - slug: qwen/qwen-audio-3.1-realtime-flash
+    voices: [cherry, ethan]
+  - slug: google/gemini-live-1
+    label: Gemini
+instructions: You are the voice. Call ask_hermes for real work.
 hermes_profile: assistant
 """
 
@@ -128,9 +145,10 @@ def test_public_view_never_contains_secrets_or_instructions(tmp_path: Path) -> N
     blob = repr(reg.public_list("assistant")) + repr(persona) + str(persona)
     assert "sk-or-v1-persona" not in blob and "hermes-secret-key" not in blob
     item = reg.public_list("assistant")[0]
+    assert len(item.pop("models")) == 1
     assert item == {"name": "assistant", "display_name": "Assistant",
                     "voice_model": "fish-audio/realtime-1-mini", "delegate_tool": "ask_hermes",
-                    "available": True, "default": True}
+                    "available": True, "default": True, "allow_adhoc": False}
 
 
 def test_toolless_model_reports_no_delegate_tool(tmp_path: Path) -> None:
@@ -158,3 +176,101 @@ def test_settings_defaults_and_overrides() -> None:
 def test_settings_reject_bad_values(env: dict[str, str]) -> None:
     with pytest.raises(ConfigError):
         Settings.from_env(env)
+
+
+# ---- model switching -------------------------------------------------------
+
+def load_one(tmp_path: Path, text: str):
+    write(tmp_path, "p.yaml", text)
+    return load_personas(tmp_path, ENV)
+
+
+def test_without_models_there_is_one_default_choice(tmp_path: Path) -> None:
+    p = load_one(tmp_path, GOOD).get("assistant")
+    assert p is not None and len(p.models) == 1
+    only = p.models[0]
+    assert (only.slug, only.label, only.voice, only.default) == (
+        "fish-audio/realtime-1-mini", "fish-audio/realtime-1-mini", "reese", True)
+    assert p.select_model(None) is only and p.select_model("") is only
+
+
+def test_models_list_default_follows_voice_model(tmp_path: Path) -> None:
+    p = load_one(tmp_path, MULTI).get("assistant")
+    assert p is not None
+    assert [m.slug for m in p.models] == ["fish-audio/realtime-1-mini", "qwen/qwen-audio-3.1-realtime-flash",
+                                          "google/gemini-live-1"]
+    assert [m.default for m in p.models] == [False, True, False]
+    # persona-level fields keep meaning "the default choice"
+    assert (p.voice_model, p.voice) == ("qwen/qwen-audio-3.1-realtime-flash", "cherry")
+    assert p.default_model is p.models[1] and p.tools_supported
+    # entry voice > first of entry voices > persona-level voice
+    assert [m.voice for m in p.models] == ["reese", "cherry", "fallback"]
+    assert p.models[1].voices == ("cherry", "ethan") and p.models[0].notes == "cheap"
+    assert [m.tools_supported for m in p.models] == [True, True, False]
+
+
+def test_models_list_without_voice_model_defaults_to_first(tmp_path: Path) -> None:
+    text = MULTI.replace("voice_model: qwen/qwen-audio-3.1-realtime-flash\n", "").replace("voice: fallback\n", "")
+    p = load_one(tmp_path, text).get("assistant")
+    assert p is not None
+    assert p.voice_model == "fish-audio/realtime-1-mini" and p.voice == "reese"
+    assert [m.default for m in p.models] == [True, False, False]
+    assert p.models[2].voice is None  # no persona-level voice to fall back to
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "needle"),
+    [
+        ("voice_model: qwen/qwen-audio-3.1-realtime-flash", "voice_model: openai/gpt-realtime-2.1", "one of the slugs"),
+        ("  - slug: google/gemini-live-1", "  - slug: fish-audio/realtime-1-mini", "duplicate slug"),
+        ("  - slug: google/gemini-live-1", "  - slug: nomodel", "models.2.slug"),
+        ("    label: Gemini", "    label: Gemini\n    voise: typo", "voise"),
+        ("    label: Gemini", "    lable: Gemini", "lable"),
+    ],
+)
+def test_invalid_models_lists(tmp_path: Path, old: str, new: str, needle: str) -> None:
+    assert old in MULTI
+    reg = load_one(tmp_path, MULTI.replace(old, new))
+    assert reg.personas == {} and needle in reg.problems[0].problem
+
+
+def test_empty_models_list_and_neither_model_given(tmp_path: Path) -> None:
+    head = "name: assistant\ninstructions: x\nhermes_profile: assistant\n"
+    reg = load_one(tmp_path, head + "models: []\n")
+    assert "at least one entry" in reg.problems[0].problem
+    reg = load_one(tmp_path, head)
+    assert "voice_model: required" in reg.problems[0].problem
+    reg = load_one(tmp_path, head + "models:\n  - slug: a/b\n")
+    assert reg.problems == [] and reg.get("assistant").voice_model == "a/b"
+
+
+def test_select_model_rules(tmp_path: Path) -> None:
+    p = load_one(tmp_path, MULTI).get("assistant")
+    assert p is not None
+    assert p.select_model("fish-audio/realtime-1-mini") is p.models[0]
+    assert p.select_model(" fish-audio/realtime-1-mini ", "reese") is p.models[0]
+    picked = p.select_model("fish-audio/realtime-1-mini", "nova")
+    assert (picked.slug, picked.voice, picked.configured) == ("fish-audio/realtime-1-mini", "nova", True)
+    for unsafe in ("a b", "x" * 65, '"}', "-lead", "é"):
+        assert p.select_model("fish-audio/realtime-1-mini", unsafe).voice == "reese"
+    assert p.select_model(None, "ethan").slug == "qwen/qwen-audio-3.1-realtime-flash"
+
+    with pytest.raises(ModelSelectionError, match="not configured for persona assistant"):
+        p.select_model("openai/gpt-realtime-2.1")
+    adhoc = p.select_model("openai/gpt-realtime-2.1", allow_adhoc=True)
+    assert (adhoc.slug, adhoc.voice, adhoc.configured, adhoc.default) == ("openai/gpt-realtime-2.1", None, False, False)
+    assert p.select_model("openai/gpt-realtime-2.1", "marin", allow_adhoc=True).voice == "marin"
+    assert not p.select_model("meta/muse-realtime-voice-1.0", allow_adhoc=True).tools_supported
+    for bad in ("noslash", "a/b?x=1", "a/b c", "x" * 200 + "/y"):
+        with pytest.raises(ModelSelectionError):
+            p.select_model(bad, allow_adhoc=True)
+        with pytest.raises(ModelSelectionError) as excinfo:
+            p.select_model(bad)
+        assert bad not in str(excinfo.value)  # malformed input is never echoed back
+
+
+@pytest.mark.parametrize(("value", "expected"), [("1", True), ("true", True), ("YES", True), (" on ", True),
+                                                 ("0", False), ("false", False), ("", False), ("nope", False)])
+def test_allow_adhoc_models_setting(value: str, expected: bool) -> None:
+    assert Settings.from_env({"ALLOW_ADHOC_MODELS": value}).allow_adhoc_models is expected
+    assert Settings.from_env({}).allow_adhoc_models is False

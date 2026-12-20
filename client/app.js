@@ -1,4 +1,4 @@
-// hermes-voice web client. Vanilla JS, no build step.
+// hermes-openrouter-live-voice web client. Vanilla JS, no build step.
 // Wire protocol (see docs/architecture.md):
 //   binary frames  = raw PCM16 mono 24 kHz, both directions
 //   text frames    = JSON events from the sidecar
@@ -9,6 +9,7 @@ const $ = (id) => document.getElementById(id);
 const ui = {
   persona: $("persona"), toggle: $("toggle"), dot: $("dot"), status: $("statusText"),
   meter: $("meter").firstElementChild, notice: $("notice"), log: $("log"), model: $("model"),
+  modelSel: $("modelSel"), voiceSel: $("voiceSel"), allRow: $("allModelsRow"), all: $("allModels"),
 };
 
 let personas = [];
@@ -17,6 +18,11 @@ let ctx = null;
 let micStream = null;
 let micNodes = [];
 let connected = false;
+let activeModel = "";      // model of the current session, as confirmed by the sidecar
+let modelOptions = [];     // what the model <select> currently offers
+const liveModels = {};     // persona name -> models fetched from /api/realtime-models
+// Models known not to support function calling (so ask_hermes cannot work with them).
+const NO_TOOLS = [/^google\/gemini-live/, /^meta\/muse/];
 
 // ---- playback -------------------------------------------------------------
 const playing = new Set();
@@ -99,7 +105,7 @@ function closeBubbles() { open.user = null; open.assistant = null; }
 
 // ---- status ---------------------------------------------------------------
 function setStatus(text, kind) {
-  ui.status.textContent = text;
+  ui.status.textContent = connected && activeModel ? `${text} · ${activeModel}` : text;
   ui.dot.className = kind || "";
 }
 
@@ -117,7 +123,10 @@ const STATE_TEXT = {
 function wsUrl(name) {
   const url = new URL("ws", window.location.href); // relative: works behind a sub-path proxy
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = "?persona=" + encodeURIComponent(name);
+  const params = new URLSearchParams({ persona: name });
+  if (ui.modelSel.value) params.set("model", ui.modelSel.value);
+  if (!ui.voiceSel.hidden && ui.voiceSel.value) params.set("voice", ui.voiceSel.value);
+  url.search = "?" + params.toString();
   return url.toString();
 }
 
@@ -158,6 +167,7 @@ async function connect() {
   sock.onopen = () => {
     if (ws !== sock) return;
     connected = true;
+    activeModel = ui.modelSel.value;
     ui.toggle.textContent = "Disconnect";
     ui.toggle.classList.add("live");
     ui.toggle.disabled = false;
@@ -221,6 +231,10 @@ function onEvent(text) {
       setStatus("Thinking…", "busy");
       break;
     case "state": {
+      if (msg.model) {
+        activeModel = String(msg.model);
+        if (msg.tools === false) addMessage("note", "This model cannot call tools: the Hermes agent is not reachable in this session.");
+      }
       const s = STATE_TEXT[msg.state];
       if (s) setStatus(s[0], s[1]);
       break;
@@ -246,6 +260,7 @@ function onEvent(text) {
 
 async function teardown() {
   connected = false;
+  activeModel = "";
   const sock = ws;
   ws = null;
   if (sock && sock.readyState <= WebSocket.OPEN) {
@@ -262,6 +277,7 @@ async function teardown() {
   ui.toggle.classList.remove("live");
   ui.toggle.disabled = !selectedPersona();
   ui.persona.disabled = personas.length === 0;
+  ui.modelSel.disabled = modelOptions.length === 0;
 }
 
 function disconnect() {
@@ -274,13 +290,84 @@ function selectedPersona() {
   return p && p.available ? p : null;
 }
 
-function onPersonaChange() {
+function toolsSupported(slug, flag) {
+  if (flag === false) return false;
+  return !NO_TOOLS.some((re) => re.test(slug));
+}
+
+// Rebuild the model picker: the persona's configured models, plus (optionally) every
+// realtime model the account can use. Keeps the current selection when it still exists.
+function renderModels(keep) {
+  const p = selectedPersona();
+  const configured = p ? (p.models || []) : [];
+  modelOptions = configured.map((m) => ({ ...m, tools: toolsSupported(m.slug, m.tools_supported) }));
+  if (p && ui.all.checked) {
+    for (const m of liveModels[p.name] || []) {
+      if (modelOptions.some((o) => o.slug === m.id)) continue;
+      modelOptions.push({ slug: m.id, label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id,
+                          voice: null, voices: [], default: false, adhoc: true,
+                          tools: toolsSupported(m.id, m.tools_supported) });
+    }
+  }
+  ui.modelSel.textContent = "";
+  for (const m of modelOptions) {
+    ui.modelSel.appendChild(new Option(m.tools ? m.label : `${m.label} — no tools`, m.slug));
+  }
+  const wanted = keep && modelOptions.some((m) => m.slug === keep) ? keep
+    : (modelOptions.find((m) => m.default) || modelOptions[0] || {}).slug;
+  if (wanted) ui.modelSel.value = wanted;
+  ui.modelSel.disabled = modelOptions.length === 0;
+  ui.allRow.hidden = !(p && p.allow_adhoc);
+  onModelChange(true);
+}
+
+function onModelChange(silent) {
+  const m = modelOptions.find((x) => x.slug === ui.modelSel.value);
+  ui.model.textContent = m ? m.slug : "";
+  // Voice names are model specific: only offer a picker when the persona lists several.
+  const voices = m && m.voices ? m.voices : [];
+  ui.voiceSel.textContent = "";
+  for (const v of voices) ui.voiceSel.appendChild(new Option(v, v));
+  if (m && m.voice && voices.includes(m.voice)) ui.voiceSel.value = m.voice;
+  ui.voiceSel.hidden = voices.length < 2;
+
   const p = personas.find((x) => x.name === ui.persona.value);
-  ui.model.textContent = p && p.voice_model ? p.voice_model : "";
-  ui.toggle.disabled = !selectedPersona();
   if (p && !p.available) showNotice(`Persona "${p.display_name}" is not usable: ${p.problem}`);
-  else if (p && !p.delegate_tool) showNotice("Note: this voice model cannot call tools, so it cannot reach the Hermes agent.");
+  else if (m && !m.tools) showNotice("Note: this voice model cannot call tools, so it cannot reach the Hermes agent (chat only).");
   else showNotice("");
+  ui.modelSel.title = m && m.notes ? `Voice model — ${m.notes}` : "Voice model";
+
+  // The realtime model is bound when the session opens: switching needs a reconnect.
+  if (silent !== true && ws) {
+    teardown().then(() => setStatus(`Model changed — press Connect to use ${m ? m.label : "it"}`, ""));
+  }
+}
+
+async function onAllModelsToggle() {
+  const p = selectedPersona();
+  const keep = ui.modelSel.value;
+  if (p && ui.all.checked && !liveModels[p.name]) {
+    ui.all.disabled = true;
+    try {
+      const res = await fetch("api/realtime-models?persona=" + encodeURIComponent(p.name), { cache: "no-store" });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+      liveModels[p.name] = Array.isArray(body.data) ? body.data : [];
+    } catch (err) {
+      ui.all.checked = false;
+      addMessage("note", `⚠ Could not load the OpenRouter model list: ${err.message || err}`);
+    } finally {
+      ui.all.disabled = false;
+    }
+  }
+  renderModels(keep);
+  if (ui.modelSel.value !== keep) onModelChange(); // selection changed: applies on reconnect
+}
+
+function onPersonaChange() {
+  ui.toggle.disabled = !selectedPersona();
+  ui.all.checked = false;
+  renderModels(new URLSearchParams(window.location.search).get("model"));
 }
 
 async function loadPersonas() {
@@ -313,6 +400,11 @@ async function loadPersonas() {
 }
 
 ui.persona.addEventListener("change", onPersonaChange);
+ui.modelSel.addEventListener("change", () => onModelChange());
+ui.voiceSel.addEventListener("change", () => {
+  if (ws) teardown().then(() => setStatus("Voice changed — press Connect", ""));
+});
+ui.all.addEventListener("change", onAllModelsToggle);
 ui.toggle.addEventListener("click", () => (ws ? disconnect() : connect()));
 window.addEventListener("pagehide", () => { if (ws) { try { ws.close(1000); } catch (_) { /* ignore */ } } });
 loadPersonas();

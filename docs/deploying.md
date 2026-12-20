@@ -1,15 +1,15 @@
 # Deploying
 
-hermes-voice is meant for a home lab or office LAN: one container next to your Hermes gateway.
+hermes-openrouter-live-voice is meant for a home lab or office LAN: one container next to your Hermes gateway.
 
 ## Docker Compose (recommended)
 
 ```bash
-git clone https://github.com/sanderkooger/hermes-voice.git && cd hermes-voice
+git clone https://github.com/sanderkooger/hermes-openrouter-live-voice.git && cd hermes-openrouter-live-voice
 cp .env.example .env         # fill in keys — see README and docs/configuration.md
 docker compose up -d --build
 docker compose ps            # STATUS should show "healthy" after ~15 s
-docker compose logs -f hermes-voice
+docker compose logs -f hermes-openrouter-live-voice
 ```
 
 What the Compose file does:
@@ -39,7 +39,7 @@ The simplest way to reach a Hermes api_server that is bound to `127.0.0.1` is to
 
 ```yaml
 services:
-  hermes-voice:
+  hermes-openrouter-live-voice:
     network_mode: host      # replaces the ports: and extra_hosts: blocks
 ```
 
@@ -137,16 +137,16 @@ A minimal systemd unit:
 
 ```ini
 [Unit]
-Description=hermes-voice
+Description=hermes-openrouter-live-voice
 After=network-online.target
 
 [Service]
-WorkingDirectory=/opt/hermes-voice
-EnvironmentFile=/opt/hermes-voice/.env
-Environment=HERMES_API_BASE=http://127.0.0.1:8642 CLIENT_DIR=/opt/hermes-voice/client
-ExecStart=/opt/hermes-voice/.venv/bin/python -m sidecar.main
+WorkingDirectory=/opt/hermes-openrouter-live-voice
+EnvironmentFile=/opt/hermes-openrouter-live-voice/.env
+Environment=HERMES_API_BASE=http://127.0.0.1:8642 CLIENT_DIR=/opt/hermes-openrouter-live-voice/client
+ExecStart=/opt/hermes-openrouter-live-voice/.venv/bin/python -m sidecar.main
 Restart=on-failure
-User=hermes-voice
+User=hermes-openrouter-live-voice
 NoNewPrivileges=true
 
 [Install]
@@ -165,7 +165,7 @@ Two separate bills:
 2. **The agent (your Hermes profile's model).** Every `ask_hermes` call is a normal Hermes agent turn, billed
    however that profile's model is billed.
 
-How hermes-voice keeps the first bill honest:
+How hermes-openrouter-live-voice keeps the first bill honest:
 
 - The upstream session is closed the moment the browser disconnects (button, closed tab, network loss).
 - OpenRouter itself closes sessions idle for 5 minutes.
