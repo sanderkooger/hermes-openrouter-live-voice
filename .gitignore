@@ -1,0 +1,22 @@
+# secrets & local config
+.env
+.env.*
+!.env.example
+personas.local/
+*.local.yaml
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# misc
+.DS_Store
+*.log
+node_modules/
