@@ -1,0 +1,18 @@
+# keep secrets and local junk out of the build context
+.env
+.env.*
+!.env.example
+.git
+.venv
+venv
+__pycache__
+*.pyc
+*.egg-info
+.pytest_cache
+.ruff_cache
+tests
+docs
+scripts
+personas.local
+*.local.yaml
+*.log

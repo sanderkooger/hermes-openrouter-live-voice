@@ -1,0 +1,259 @@
+# hermes-voice
+
+**Talk to your [Hermes Agent](https://github.com/NousResearch/hermes-agent) bots in real time — and interrupt them
+whenever you like.**
+
+hermes-voice is a small sidecar service plus a LAN web page that gives any Hermes profile a live, bidirectional
+voice conversation. Speech in, speech out, server-side voice activity detection, and true barge-in, using a
+speech-to-speech model from [OpenRouter Realtime (alpha)](https://openrouter.ai/docs/guides/overview/multimodal/realtime).
+
+The important design decision: **there is exactly one brain per persona — your Hermes profile.** The realtime
+model is only the mouth and ears. Whenever you ask for something that needs real work, it calls a single function,
+`ask_hermes`, which hands the request to the real Hermes profile. That profile runs its normal agent loop (tools,
+terminal, code, cron, memory, skills — unchanged) and its answer is spoken back to you.
+
+```
+Browser (LAN web page)  ──WebSocket──►  hermes-voice sidecar (Docker, Python)
+   mic PCM16 24k ▲▼                        │
+                                           ├─ Voice layer: OpenRouter Realtime WS
+                                           │    wss://openrouter.ai/api/alpha/realtime?model=<slug>
+                                           │    (OpenAI Realtime GA event schema; the "mouth & ears":
+                                           │     server VAD, barge-in, speech in / speech out)
+                                           │
+                                           └─ Brain layer: function-calling delegate tool
+                                                POST {HERMES_API_BASE}/p/{profile}/v1/chat/completions
+                                                → the real Hermes profile runs its full agent loop
+                                                  (tools, terminal, code, cron, memory, skills — unchanged)
+```
+
+- **Interrupt anytime.** Start talking and playback stops within a few hundred milliseconds; the model's
+  response and any in-flight agent call are cancelled.
+- **One conversation, one Hermes session.** Repeated `ask_hermes` calls in a voice session continue the same
+  Hermes session, so the agent remembers what you just asked.
+- **Keys stay on the server.** The browser never sees an API key.
+- **Small.** About 1,500 lines of Python (FastAPI, websockets, httpx), vanilla JS client, no build step.
+
+> **Status:** early. OpenRouter Realtime is an alpha API and may change underneath this project.
+
+## Contents
+
+- [Prerequisites](#prerequisites)
+- [Quickstart (about 15 minutes)](#quickstart-about-15-minutes)
+- [Configuration reference](#configuration-reference)
+- [Choosing a voice model (cost table)](#choosing-a-voice-model-cost-table)
+- [Troubleshooting](#troubleshooting)
+- [Security](#security)
+- [Development](#development)
+- More: [architecture](docs/architecture.md) · [configuration](docs/configuration.md) ·
+  [deploying](docs/deploying.md) · [Hermes setup](docs/hermes-setup.md)
+
+## Prerequisites
+
+1. **A working Hermes Agent install** with the gateway running and the **api_server enabled**, plus an
+   `API_SERVER_KEY` for every profile you want to talk to. Step-by-step: [docs/hermes-setup.md](docs/hermes-setup.md).
+2. **An OpenRouter API key with _Realtime access_ and the _Global_ data region.** Without both, OpenRouter
+   answers `403` before the WebSocket even opens. Realtime also places a **$0.50 spend hold per session**, so the
+   account needs credit.
+3. **Docker** with Compose (or Python 3.13+ if you prefer to run it directly).
+4. **A browser that is allowed to use the microphone.** Browsers only expose the mic on `https://` pages and on
+   `http://localhost`. On the machine running Docker, `http://localhost:8787` just works. From other devices on
+   your LAN you need HTTPS in front — a five-line reverse proxy config, see
+   [docs/deploying.md](docs/deploying.md#https-required-for-other-devices).
+
+## Quickstart (about 15 minutes)
+
+### 1. Enable the Hermes API server (once)
+
+On the machine running Hermes — full explanation in [docs/hermes-setup.md](docs/hermes-setup.md):
+
+```bash
+# default agent: owns the HTTP listener (port 8642)
+hermes config set API_SERVER_ENABLED true
+hermes config set API_SERVER_KEY "$(openssl rand -hex 32)"
+
+# every other profile you want to talk to gets ITS OWN key (here: a profile called "assistant")
+hermes -p assistant config set API_SERVER_KEY "$(openssl rand -hex 32)"
+
+hermes gateway restart        # required: keys are read at gateway start
+```
+
+Check it, using the key now stored in `~/.hermes/profiles/assistant/.env`:
+
+```bash
+curl -H "Authorization: Bearer <assistant's API_SERVER_KEY>" http://127.0.0.1:8642/p/assistant/v1/models
+```
+
+> **Docker and `127.0.0.1`:** Hermes binds its API server to loopback by default, which a container cannot reach.
+> Pick one of the three options in [docs/hermes-setup.md](docs/hermes-setup.md#4-make-hermes-reachable-from-the-container)
+> before you continue — this is the most common setup problem.
+
+### 2. Configure hermes-voice
+
+```bash
+git clone https://github.com/sanderkooger/hermes-voice.git
+cd hermes-voice
+cp .env.example .env
+```
+
+Edit `.env`:
+
+```dotenv
+OPENROUTER_API_KEY_ASSISTANT=sk-or-v1-...          # realtime access + Global region
+HERMES_API_KEY_ASSISTANT=<assistant's API_SERVER_KEY>
+HERMES_API_BASE=http://host.docker.internal:8642
+```
+
+The `_ASSISTANT` suffix is the persona's `name`, uppercased. The shipped example persona
+([`personas/example.yaml`](personas/example.yaml)) is called `assistant` and delegates to the Hermes profile
+`assistant`. Edit `hermes_profile`, `voice_model`, `voice` and `instructions` to taste, or copy the file to add
+more personas (use `hermes_profile: default` for the default Hermes agent).
+
+### 3. Run
+
+```bash
+docker compose up -d --build
+docker compose ps            # should become "healthy"
+```
+
+Open **http://localhost:8787**, pick the persona, press **Connect**, allow the microphone, and talk.
+Try: *"What's on my schedule today?"* — you should hear "one moment", see *Asking the agent…* in the
+transcript, and then hear your Hermes profile's answer. Talk over it to interrupt.
+
+### 4. (Optional) Smoke-test a model without the sidecar
+
+```bash
+pip install websockets
+OPENROUTER_API_KEY=sk-or-v1-... python scripts/probe.py fish-audio/realtime-1-mini --wav probe.wav
+```
+
+The probe opens a realtime session, checks that audio comes back, that the model calls a function tool and
+speaks its result, and prints `PASS`/`FAIL` per check. It runs for a few seconds.
+
+## Configuration reference
+
+Everything is documented in [docs/configuration.md](docs/configuration.md). The short version:
+
+**Persona file** (`personas/<anything>.yaml`, one per persona):
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `name` | yes | – | Lowercase id (`[a-z][a-z0-9_-]*`). Selects the env keys. |
+| `display_name` | no | title-cased `name` | Label in the web UI. |
+| `voice_model` | yes | – | OpenRouter realtime slug, e.g. `fish-audio/realtime-1-mini`. |
+| `voice` | no | model default | Voice name; model specific. |
+| `instructions` | yes | – | System prompt for the *voice* model. Must tell it to call `ask_hermes`. |
+| `hermes_profile` | yes | – | Hermes profile to delegate to (`default` for the default agent). |
+| `delegate_tool_name` | no | `ask_hermes` | Function name exposed to the voice model. |
+| `delegate_timeout_s` | no | `300` | Max seconds for one delegate call. |
+| `transcription_model` | no | unset | Enables user-speech transcripts, if the voice model supports it. |
+
+**Environment** (`.env`):
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `OPENROUTER_API_KEY_<NAME>` | one of these | – | Persona's OpenRouter key. |
+| `OPENROUTER_API_KEY` | one of these | – | Fallback key for personas without their own. |
+| `HERMES_API_KEY_<NAME>` | yes | – | The Hermes profile's `API_SERVER_KEY`. |
+| `HERMES_API_BASE` | no | `http://host.docker.internal:8642` | Hermes api_server address. |
+| `PORT` | no | `8787` | Listen port. |
+| `PERSONAS_DIR` | no | `./personas` (`/app/personas` in Docker) | Persona directory. |
+| `DEFAULT_PERSONA` | no | – | Persona preselected in the UI. |
+| `MAX_SESSIONS` | no | `5` | Concurrent voice sessions allowed. |
+| `ALLOWED_ORIGINS` | no | – | Extra browser origins allowed to open the WebSocket. |
+| `LOG_LEVEL` | no | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+
+`<NAME>` is the persona `name` uppercased with `-` replaced by `_` (`my-bot` → `MY_BOT`).
+
+## Choosing a voice model (cost table)
+
+Prices as published by OpenRouter **at the time of writing (December 2026)** — check the model pages before
+relying on them. "Tools" means function calling works, which `ask_hermes` requires.
+
+| Model | Price | Tools (`ask_hermes`) | Notes |
+|---|---|---|---|
+| `fish-audio/realtime-1-mini` | $1.20 / hour | ✅ | Full duplex. Good default. |
+| `qwen/qwen-audio-3.1-realtime-flash` | $0.93 in / $1.87 out per M audio tokens | ✅ | |
+| `openai/gpt-realtime-2.1` | $32 in / $64 out per M audio tokens | ✅ | Needs `session.type: "realtime"` (always sent). |
+| `x-ai/grok-voice` | $0.08 / min ($4.80 / hour) | ✅ | Ignores per-response tools/instructions (not used here). |
+| `elevenlabs/realtime-v1-mini` | $0.08 / min + LLM tokens | ✅ | Ignores per-response tools/instructions (not used here). |
+| `openai/gpt-live-1` | $0.05 / min ($3.00 / hour) | not verified | Try `scripts/probe.py` first. |
+| `meta/muse-realtime-voice-1.0` | $0.02 / min ($1.20 / hour) | ❌ | **Cannot reach Hermes.** Chat only. |
+| `google/gemini-live-1` | $3 in / $12 out per M audio tokens | ❌ | **Cannot reach Hermes.** Ignores tools, rejects `response.cancel`. |
+
+Things that affect your bill:
+
+- **Per-minute and per-hour models bill the whole time the session is open**, including silence. Press
+  **Disconnect** (or close the tab) when you are done: the sidecar closes the OpenRouter socket immediately.
+- OpenRouter closes sessions after **5 minutes idle** and allows **5 concurrent sessions per account**.
+- Each session places a **$0.50 spend hold**.
+- The Hermes profile's own model usage (the actual agent work) is billed wherever that profile's model is billed.
+
+## Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| UI: *"OpenRouter refused the realtime connection (403)"* | The key lacks **Realtime access** or the **Global** data region. Fix it in the OpenRouter key settings. Confirm with `scripts/probe.py`. |
+| UI: *"OpenRouter rejected the API key (401)"* | Wrong or revoked key in `OPENROUTER_API_KEY_<NAME>` / `OPENROUTER_API_KEY`. Restart the container after editing `.env`. |
+| UI: *"rate limiting (429)"* | More than 5 realtime sessions are open on the account. Close other tabs/sessions. |
+| Persona shows *(unavailable)* | The message under the picker names the missing variable (e.g. `HERMES_API_KEY_ASSISTANT is not set`) or the invalid YAML field. Values still set to the `.env.example` placeholders count as unset. |
+| Bot says *"I couldn't reach the agent just now"* | The sidecar cannot reach Hermes. `docker compose logs hermes-voice` shows why. Usually Hermes is bound to `127.0.0.1` ([fix](docs/hermes-setup.md#4-make-hermes-reachable-from-the-container)), the gateway is not running, or `HERMES_API_BASE` is wrong. |
+| Bot says *"…it rejected my credentials"* (log: `HTTP 401`) | `HERMES_API_KEY_<NAME>` is not that profile's `API_SERVER_KEY`. Each profile has its own key; the default agent's key is rejected on `/p/<profile>/`, and a profile with no key of its own is unreachable. Also restart the Hermes gateway after setting a key. |
+| Log: `HTTP 404` from Hermes | `hermes_profile` is not a profile your gateway serves (Hermes: *Unknown or unconfigured profile*). Check the spelling and `hermes gateway status`. |
+| Page says the browser will not allow microphone access | You opened it over plain `http://` on a LAN address. Use `http://localhost:8787` or put HTTPS in front ([how](docs/deploying.md#https-required-for-other-devices)). |
+| Connected, but no audio from the bot | Check the tab is not muted and the right output device is selected. Run `scripts/probe.py <slug> --wav out.wav` to check the model produces audio with your key. Check `voice` is valid for the model (remove it to use the default). |
+| Mic meter does not move | Wrong input device or OS-level mic permission. Check the browser's site settings. |
+| The bot interrupts itself / hears its own voice (echo) | Speaker sound is leaking into the mic and triggers voice detection. Use headphones, lower the volume, or use a device with good echo cancellation. Browser echo cancellation is already requested. |
+| Agent calls get cancelled mid-way | By design any detected speech (including coughs or background voices) is a barge-in and cancels the in-flight `ask_hermes`. Use headphones / a quieter room. |
+| The bot never calls the agent, it just chats | The model does not support tools (see table), or the `instructions` do not tell it to call `ask_hermes`. |
+| The bot reads out markdown or URLs | Tell the voice model, in `instructions`, to summarise the agent's answer in spoken language (see the example persona). |
+| No user transcript in the UI | Expected unless `transcription_model` is set and supported by the model. Assistant transcripts depend on the model too. |
+| WebSocket closes immediately behind a reverse proxy | The proxy is not forwarding the `Upgrade` headers, or it rewrites `Host` so the origin check fails (log: `rejected WebSocket from foreign origin`). Preserve `Host` or set `ALLOWED_ORIGINS`. |
+| Session ends after a while of silence | OpenRouter's 5-minute idle timeout. Reconnect. |
+
+Model quirks worth knowing are listed in [docs/configuration.md](docs/configuration.md#model-quirks).
+
+## Security
+
+Read this before exposing the service to anything but yourself.
+
+- **hermes-voice has no login.** Anyone who can open the page can talk to your Hermes profiles — which can run
+  terminal commands and use every tool the profile has — and can spend your OpenRouter credit.
+  **Keep it on a trusted LAN or VPN. Do not expose it to the internet without putting authentication in front**
+  (reverse proxy with SSO/basic auth, Tailscale, etc.). See [docs/deploying.md](docs/deploying.md).
+- **Keys are server-side only.** OpenRouter and Hermes keys live in `.env`, are read by the sidecar and are never
+  sent to the browser, never written to logs (handshake logging is suppressed and log output is redacted), and
+  never part of `/healthz` or `/api/personas`. Persona instructions are not exposed either.
+- **`.env` is gitignored and excluded from the Docker build context.** Do not put keys in persona YAML files.
+- **Cross-site protection.** The WebSocket only accepts browser connections whose `Origin` matches the host the
+  page was served from (plus `ALLOWED_ORIGINS`), so a random website cannot drive your agent from your browser.
+- **Voice is an untrusted input channel.** Whatever is said near the microphone — by anyone — becomes a task for
+  your agent. Keep Hermes' own approval settings for dangerous actions in mind.
+- **Use one OpenRouter key per persona** with a spending limit, so a mistake is bounded.
+- The container runs as a non-root user with a read-only filesystem, no capabilities and `no-new-privileges`.
+
+## Development
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e '.[dev]'
+pytest -q                      # no network needed
+cp .env.example .env           # fill in, then:
+set -a && . ./.env && set +a
+HERMES_API_BASE=http://127.0.0.1:8642 python -m sidecar.main
+```
+
+Layout:
+
+```
+sidecar/realtime.py   OpenRouter realtime protocol (GA schema): event builders, parser, WS client
+sidecar/delegate.py   Hermes api_server client (session continuity, cancellable, never raises)
+sidecar/pipeline.py   per-connection orchestration + barge-in logic
+sidecar/config.py     persona YAML + env resolution
+sidecar/main.py       FastAPI app: /, /ws, /api/personas, /healthz
+client/               vanilla JS web client (AudioWorklet capture, scheduled playback)
+scripts/probe.py      standalone OpenRouter realtime smoke probe
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

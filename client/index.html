@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Hermes Voice</title>
+  <style>
+    :root { --bg:#0f1115; --panel:#181b22; --text:#e7e9ee; --muted:#8a90a0; --accent:#5b9dff;
+            --danger:#ff6b6b; --ok:#4cd08a; --border:#272b36; }
+    @media (prefers-color-scheme: light) {
+      :root { --bg:#f5f6f8; --panel:#fff; --text:#1c1f26; --muted:#667; --border:#dde0e6; }
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body { margin:0; background:var(--bg); color:var(--text);
+           font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+           display:flex; flex-direction:column; align-items:center; }
+    main { width:100%; max-width:720px; flex:1; display:flex; flex-direction:column;
+           padding:16px; gap:12px; min-height:0; }
+    h1 { font-size:1.15rem; margin:4px 0; }
+    h1 small { color:var(--muted); font-weight:400; font-size:.8rem; margin-left:.5em; }
+    .panel { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:12px; }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    select, button { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--border);
+                     border-radius:8px; padding:9px 12px; }
+    select { flex:1; min-width:160px; }
+    button { cursor:pointer; background:var(--accent); border-color:var(--accent); color:#fff;
+             font-weight:600; min-width:120px; }
+    button.live { background:var(--danger); border-color:var(--danger); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    #status { color:var(--muted); font-size:.9rem; display:flex; align-items:center; gap:8px; margin-top:10px; }
+    #dot { width:10px; height:10px; border-radius:50%; background:var(--muted); flex:none; }
+    #dot.on { background:var(--ok); } #dot.busy { background:var(--accent); } #dot.err { background:var(--danger); }
+    #meter { height:6px; background:var(--bg); border-radius:3px; overflow:hidden; margin-top:10px;
+             border:1px solid var(--border); }
+    #meter > div { height:100%; width:0; background:var(--ok); transition:width 60ms linear; }
+    #notice { color:var(--danger); font-size:.9rem; white-space:pre-wrap; }
+    #notice:empty { display:none; }
+    #log { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:8px; min-height:160px; }
+    .msg { max-width:85%; padding:8px 12px; border-radius:12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .msg.user { align-self:flex-end; background:var(--accent); color:#fff; }
+    .msg.assistant { align-self:flex-start; background:var(--bg); border:1px solid var(--border); }
+    .msg.note { align-self:center; color:var(--muted); font-size:.82rem; padding:2px 8px; }
+    footer { color:var(--muted); font-size:.78rem; padding:0 16px 12px; text-align:center; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Hermes Voice <small id="model"></small></h1>
+    <div class="panel">
+      <div class="row">
+        <select id="persona" aria-label="Persona" disabled><option>Loading…</option></select>
+        <button id="toggle" disabled>Connect</button>
+      </div>
+      <div id="status"><span id="dot"></span><span id="statusText">Loading personas…</span></div>
+      <div id="meter" title="Microphone level"><div></div></div>
+    </div>
+    <div id="notice" class="panel" role="alert"></div>
+    <div id="log" class="panel" aria-live="polite"></div>
+  </main>
+  <footer>Just start talking — you can interrupt at any time. Headphones give the best results.</footer>
+  <script src="app.js"></script>
+</body>
+</html>

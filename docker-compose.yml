@@ -1,0 +1,27 @@
+services:
+  hermes-voice:
+    build: .
+    image: hermes-voice:local
+    container_name: hermes-voice
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # LAN-reachable by default. Use "127.0.0.1:8787:8787" when a reverse proxy
+      # on this host terminates TLS (recommended, see docs/deploying.md).
+      - "8787:8787"
+    extra_hosts:
+      # Lets the container reach a Hermes gateway running on the Docker host.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Your personas (one YAML per persona). Edit, then `docker compose restart`.
+      - ./personas:/app/personas:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8787')+'/healthz', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

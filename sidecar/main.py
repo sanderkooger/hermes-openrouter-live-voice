@@ -1,0 +1,261 @@
+"""FastAPI app: static web client, ``/api/personas``, ``/healthz`` and the ``/ws`` audio bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import FastAPI, WebSocket
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.websockets import WebSocketDisconnect, WebSocketState
+
+from . import __version__
+from .config import Persona, PersonaRegistry, Settings, load_personas
+from .delegate import HermesDelegate
+from .pipeline import Upstream, VoiceSession
+from .realtime import RealtimeConnection, UpstreamConnectError
+
+log = logging.getLogger("hermes_voice")
+
+UpstreamFactory = Callable[[Persona, Settings], Awaitable[Upstream]]
+
+_SECRET_RE = re.compile(r"(sk-or-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+|(Bearer\s+)[^\s\"',]+", re.IGNORECASE)
+
+
+def redact(text: str) -> str:
+    """Mask anything key-shaped. Defence in depth: the code never logs keys on purpose."""
+    return _SECRET_RE.sub(lambda m: f"{m.group(1)}…[redacted]" if m.group(1) else f"{m.group(2)}[redacted]", text)
+
+
+class RedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        cleaned = redact(message)
+        if cleaned != message:
+            record.msg, record.args = cleaned, None
+        return True
+
+
+def configure_logging(level: str) -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.addFilter(RedactingFilter())
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(level)
+    # These libraries dump handshake headers / request details at DEBUG.
+    for noisy in ("websockets", "httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    # uvicorn's WebSocket layer logs every frame at DEBUG (audio hex, transcript text).
+    logging.getLogger("uvicorn").setLevel(max(logging.INFO, logging.getLevelName(level)))
+
+
+async def open_openrouter(persona: Persona, settings: Settings) -> Upstream:
+    return await RealtimeConnection.open(
+        base_url=settings.realtime_url,
+        model=persona.voice_model,
+        api_key=persona.openrouter_api_key.get_secret_value(),
+    )
+
+
+def origin_allowed(origin: str | None, host: str | None, allowed: frozenset[str]) -> bool:
+    """Block cross-site WebSocket hijacking: a browser page may only connect from our own origin.
+
+    Non-browser clients send no ``Origin`` and are allowed (they are not subject to CSWSH).
+    """
+    if not origin:
+        return True
+    origin = origin.rstrip("/").lower()
+    if origin in allowed or "*" in allowed:
+        return True
+    return bool(host) and urlsplit(origin).netloc == host.lower()
+
+
+class _BrowserSocket:
+    """Adapts a Starlette WebSocket to :class:`sidecar.pipeline.Browser`."""
+
+    def __init__(self, ws: WebSocket) -> None:
+        self._ws = ws
+        self._lock = asyncio.Lock()
+
+    async def send_bytes(self, data: bytes) -> None:
+        async with self._lock:
+            await self._ws.send_bytes(data)
+
+    async def send_json(self, message: dict[str, Any]) -> None:
+        async with self._lock:
+            await self._ws.send_json(message)
+
+    async def receive(self) -> bytes | str | None:
+        try:
+            message = await self._ws.receive()
+        except (WebSocketDisconnect, RuntimeError):
+            return None
+        if message["type"] == "websocket.disconnect":
+            return None
+        if message.get("bytes") is not None:
+            return message["bytes"]
+        return message.get("text") or ""
+
+    async def fail(self, text: str, code: int = 1011) -> None:
+        try:
+            await self.send_json({"type": "error", "message": text, "fatal": True})
+        except Exception:  # noqa: BLE001
+            pass
+        await self.close(code)
+
+    async def close(self, code: int = 1000) -> None:
+        if self._ws.application_state is WebSocketState.CONNECTED:
+            try:
+                await self._ws.close(code)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    registry: PersonaRegistry | None = None,
+    upstream_factory: UpstreamFactory = open_openrouter,
+    http_client: httpx.AsyncClient | None = None,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    registry = registry if registry is not None else load_personas(settings.personas_dir)
+    started = time.monotonic()
+    state: dict[str, Any] = {"sessions": 0, "http": http_client}
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        owns_client = state["http"] is None
+        if owns_client:
+            state["http"] = httpx.AsyncClient(follow_redirects=False)
+        try:
+            yield
+        finally:
+            if owns_client:
+                await state["http"].aclose()
+                state["http"] = None
+
+    app = FastAPI(title="hermes-voice", version=__version__, lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse:
+        return JSONResponse({
+            "status": "ok",
+            "version": __version__,
+            "personas": len(registry.personas),
+            "personas_unavailable": len(registry.problems),
+            "active_sessions": state["sessions"],
+            "max_sessions": settings.max_sessions,
+            "uptime_s": int(time.monotonic() - started),
+        })
+
+    @app.get("/api/personas")
+    async def personas() -> JSONResponse:
+        return JSONResponse(registry.public_list(settings.default_persona),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        if not origin_allowed(ws.headers.get("origin"), ws.headers.get("host"), settings.allowed_origins):
+            log.warning("rejected WebSocket from foreign origin %r", ws.headers.get("origin"))
+            await ws.close(1008)  # before accept -> HTTP 403
+            return
+        await ws.accept()
+        browser = _BrowserSocket(ws)
+
+        name = ws.query_params.get("persona") or settings.default_persona or ""
+        persona = registry.get(name)
+        if persona is None:
+            problem = registry.problem_for(name)
+            detail = f"Persona '{name}' is unavailable: {problem.problem}" if problem else "Unknown persona."
+            await browser.fail(detail, 1008)
+            return
+        if state["sessions"] >= settings.max_sessions:
+            await browser.fail(f"Too many voice sessions (max {settings.max_sessions}).", 1013)
+            return
+
+        state["sessions"] += 1
+        label = f"{persona.name}#{id(ws) & 0xFFFF:04x}"
+        t0 = time.monotonic()
+        upstream: Upstream | None = None
+        try:
+            await browser.send_json({"type": "state", "state": "connecting"})
+            try:
+                upstream = await upstream_factory(persona, settings)
+            except UpstreamConnectError as exc:
+                log.warning("%s: upstream connect failed: %s", label, exc)
+                await browser.fail(exc.user_message())
+                return
+            log.info("%s: voice session started (model=%s)", label, persona.voice_model)
+            session = VoiceSession(
+                upstream=upstream,
+                browser=browser,
+                delegate=HermesDelegate(
+                    client=state["http"],
+                    api_base=settings.hermes_api_base,
+                    profile=persona.hermes_profile,
+                    api_key=persona.hermes_api_key.get_secret_value(),
+                    timeout_s=persona.delegate_timeout_s,
+                ),
+                model=persona.voice_model,
+                instructions=persona.instructions,
+                voice=persona.voice,
+                delegate_tool_name=persona.delegate_tool_name,
+                transcription_model=persona.transcription_model,
+                label=label,
+            )
+            await session.run()  # closes upstream in its own finally
+            upstream = None
+            if session.close_reason == "upstream_closed":
+                await browser.fail("The voice model closed the session.", 1011)
+            log.info("%s: voice session ended (%s, %.0fs)", label, session.close_reason,
+                     time.monotonic() - t0)
+        except Exception:  # noqa: BLE001
+            log.exception("%s: voice session crashed", label)
+            await browser.fail("Internal error in the voice session.")
+        finally:
+            state["sessions"] -= 1
+            if upstream is not None:
+                await upstream.close()
+            await browser.close()
+
+    if settings.client_dir.is_dir():
+        app.mount("/", StaticFiles(directory=settings.client_dir, html=True), name="client")
+    else:
+        log.warning("client directory %s not found; web UI disabled", settings.client_dir)
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    settings = Settings.from_env()
+    configure_logging(settings.log_level)
+    uvicorn.run(
+        create_app(settings),
+        host=settings.host,
+        port=settings.port,
+        log_config=None,
+        access_log=False,
+        ws_max_size=1024 * 1024,
+        ws_ping_interval=20,
+        ws_ping_timeout=20,
+        timeout_graceful_shutdown=5,
+    )
+
+
+if __name__ == "__main__":
+    main()
