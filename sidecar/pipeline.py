@@ -122,6 +122,7 @@ class VoiceSession:
         voice: str | None,
         delegate_tool_name: str = "ask_hermes",
         transcription_model: str | None = None,
+        turn_detection: dict[str, Any] | None = None,
         label: str = "session",
     ) -> None:
         self._up = upstream
@@ -132,6 +133,7 @@ class VoiceSession:
         self._voice = voice
         self._tool_name = delegate_tool_name
         self._transcription_model = transcription_model
+        self._turn_detection = turn_detection
         self._label = label
 
         self.turn = TurnState(self._quirks)
@@ -148,11 +150,13 @@ class VoiceSession:
 
     def session_update(self) -> rt.Event:
         tools = [rt.build_delegate_tool(self._tool_name)] if self._quirks.supports_tools else None
+        td = self._turn_detection if self._turn_detection is not None else self._quirks.turn_detection
         return rt.build_session_update(
             instructions=self._instructions,
             voice=self._voice,
             tools=tools,
             transcription_model=self._transcription_model,
+            turn_detection=td,
         )
 
     async def run(self) -> None:

@@ -304,6 +304,7 @@ def create_app(
                 voice=choice.voice,
                 delegate_tool_name=persona.delegate_tool_name,
                 transcription_model=persona.transcription_model,
+                turn_detection=choice.turn_detection,
                 label=label,
             )
             await session.run()  # closes upstream in its own finally

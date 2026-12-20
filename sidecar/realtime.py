@@ -49,10 +49,21 @@ class ModelQuirks:
 
     supports_tools: bool = True
     supports_cancel: bool = True
+    # Default ``audio.input.turn_detection`` when the persona YAML sets none.
+    turn_detection: dict[str, Any] | None = None
 
 
 _NO_TOOLS_NO_CANCEL = ModelQuirks(supports_tools=False, supports_cancel=False)
 _NO_TOOLS = ModelQuirks(supports_tools=False)
+# Qwen's server VAD ends a turn far too eagerly on the bare default and cuts a
+# sentence mid-thought. The GA server_vad knobs (OpenRouter realtime docs) give
+# the speaker room to pause.
+_QWEN_TURN_DETECTION = {
+    "type": "server_vad",
+    "silence_duration_ms": 1200,
+    "prefix_padding_ms": 500,
+}
+_QWEN = ModelQuirks(turn_detection=_QWEN_TURN_DETECTION)
 _DEFAULT = ModelQuirks()
 
 
@@ -63,6 +74,8 @@ def quirks_for(model: str) -> ModelQuirks:
         return _NO_TOOLS_NO_CANCEL
     if slug.startswith("meta/muse"):
         return _NO_TOOLS
+    if slug.startswith("qwen/"):
+        return _QWEN
     return _DEFAULT
 
 
@@ -106,6 +119,7 @@ def build_session_update(
     voice: str | None,
     tools: list[Event] | None = None,
     transcription_model: str | None = None,
+    turn_detection: dict[str, Any] | None = None,
 ) -> Event:
     """``session.update`` in the GA shape.
 
@@ -113,8 +127,16 @@ def build_session_update(
     ``openai/gpt-realtime-2.1``; it is sent for every model. Tools are declared
     here only (never per response): ``x-ai/grok-voice`` and ``elevenlabs/*``
     ignore per-response tools/instructions.
+
+    ``turn_detection`` is passed through as given (GA ``server_vad`` /
+    ``semantic_vad`` plus ``threshold``, ``prefix_padding_ms``,
+    ``silence_duration_ms``, ``create_response``, ``interrupt_response``,
+    ``eagerness``); the bare default is a plain ``server_vad``.
     """
-    audio_in: Event = {"format": dict(PCM_FORMAT), "turn_detection": {"type": "server_vad"}}
+    audio_in: Event = {
+        "format": dict(PCM_FORMAT),
+        "turn_detection": dict(turn_detection) if turn_detection is not None else {"type": "server_vad"},
+    }
     if transcription_model:
         audio_in["transcription"] = {"model": transcription_model}
     audio_out: Event = {"format": dict(PCM_FORMAT)}

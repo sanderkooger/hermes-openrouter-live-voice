@@ -48,6 +48,28 @@ def is_safe_voice(value: str) -> bool:
     return bool(_VOICE_RE.match(value))
 
 
+_TURN_DETECTION_KEYS = frozenset({
+    "type", "threshold", "prefix_padding_ms", "silence_duration_ms",
+    "create_response", "interrupt_response", "eagerness",
+})
+
+
+def validate_turn_detection(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate an ``audio.input.turn_detection`` override from a persona YAML."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("must be a mapping like {type: server_vad, silence_duration_ms: 1200}")
+    unknown = sorted(set(value) - _TURN_DETECTION_KEYS)
+    if unknown:
+        raise ValueError(
+            f"unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(_TURN_DETECTION_KEYS))}"
+        )
+    if value.get("type") not in ("server_vad", "semantic_vad"):
+        raise ValueError("type must be 'server_vad' or 'semantic_vad'")
+    return dict(value)
+
+
 class ConfigError(ValueError):
     """Invalid global configuration (bad env var). Fatal at startup."""
 
@@ -77,6 +99,7 @@ class ModelEntry(BaseModel):
     voice: str | None = None  # overrides the persona-level voice for this model
     voices: list[str] | None = None  # optional: other voice names to offer in the UI
     notes: str | None = None
+    turn_detection: dict[str, Any] | None = None  # overrides the persona-level setting
 
     @field_validator("slug")
     @classmethod
@@ -84,6 +107,11 @@ class ModelEntry(BaseModel):
         if not is_model_slug(v):
             raise ValueError("must be an OpenRouter model slug like 'vendor/model'")
         return v
+
+    @field_validator("turn_detection")
+    @classmethod
+    def _check_turn_detection(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        return validate_turn_detection(v)
 
 
 class PersonaFile(BaseModel):
@@ -102,6 +130,14 @@ class PersonaFile(BaseModel):
     delegate_timeout_s: float = Field(default=300.0, gt=0, le=3600)
     # Optional: enables user-speech transcripts (`audio.input.transcription.model`).
     transcription_model: str | None = None
+    # Optional `audio.input.turn_detection` override for every model of this persona
+    # (e.g. {type: server_vad, silence_duration_ms: 1200}); per-model entries may override.
+    turn_detection: dict[str, Any] | None = None
+
+    @field_validator("turn_detection")
+    @classmethod
+    def _check_turn_detection(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        return validate_turn_detection(v)
 
     @field_validator("name")
     @classmethod
@@ -159,6 +195,7 @@ class ModelChoice:
     notes: str | None = None
     default: bool = False
     configured: bool = True
+    turn_detection: dict[str, Any] | None = None
 
     @property
     def tools_supported(self) -> bool:
@@ -235,7 +272,8 @@ class Persona:
         if choice is not None:
             if explicit_voice and explicit_voice != choice.voice:
                 return ModelChoice(choice.slug, choice.label, explicit_voice, choice.voices,
-                                   choice.notes, choice.default)
+                                   choice.notes, choice.default,
+                                   turn_detection=choice.turn_detection)
             return choice
         shown = model if is_model_slug(model) else "(invalid slug)"
         if not allow_adhoc:
@@ -315,7 +353,8 @@ def resolve_models(spec: PersonaFile) -> tuple[ModelChoice, ...]:
     """
     if spec.models is None:
         assert spec.voice_model is not None  # guaranteed by PersonaFile validation
-        return (ModelChoice(spec.voice_model, spec.voice_model, spec.voice, default=True),)
+        return (ModelChoice(spec.voice_model, spec.voice_model, spec.voice, default=True,
+                            turn_detection=spec.turn_detection),)
     default_slug = spec.voice_model or spec.models[0].slug
     choices = []
     for entry in spec.models:
@@ -323,8 +362,10 @@ def resolve_models(spec: PersonaFile) -> tuple[ModelChoice, ...]:
         voice = entry.voice or (voices[0] if voices else None) or spec.voice
         if entry.voice and entry.voice not in voices and voices:
             voices = (entry.voice, *voices)
+        td = entry.turn_detection if entry.turn_detection is not None else spec.turn_detection
         choices.append(ModelChoice(entry.slug, entry.label or entry.slug, voice, voices,
-                                   entry.notes, default=entry.slug == default_slug))
+                                   entry.notes, default=entry.slug == default_slug,
+                                   turn_detection=td))
     return tuple(choices)
 
 
