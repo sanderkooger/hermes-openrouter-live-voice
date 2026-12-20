@@ -21,12 +21,15 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
      appended (Kiosk Satellite sends its kiosk name and area there);
    - **voice** = the persona's voice;
    - **tools** = `ask_hermes` only (any tool list the client sent is replaced);
-   - **turn detection** = kept, but `create_response` and `interrupt_response` are forced
-     to `true`: Qwen (Alibaba Model Studio, which OpenRouter fronts) never finishes a
-     turn when a client uses OpenAI's userTurn mode (`create_response: false`) — no
-     `speech_stopped`, no answer, and its own `response.create` is refused with
-     `invalid_value`. A client that turns detection off (`turn_detection: null`) gets
-     the same server VAD;
+   - **turn detection** = kept, but `create_response` is forced to `true` and
+     `interrupt_response` to `false`: Qwen (Alibaba Model Studio, which OpenRouter
+     fronts) never finishes a turn when a client uses OpenAI's userTurn mode
+     (`create_response: false`) — no `speech_stopped`, no answer, and its own
+     `response.create` is refused with `invalid_value`. `interrupt_response: false`
+     keeps Qwen from interrupting itself on echo while Kiosk Satellite keeps the
+     microphone open during playback — the kiosk's own barge-in still arrives as a
+     `response.cancel`. A client that turns detection off (`turn_detection: null`)
+     gets the same server VAD;
    - `audio.input.transcription` is removed: OpenRouter refuses it during the alpha
      (Qwen still sends its own `conversation.item.input_audio_transcription.*` events);
    - everything else (format, silence durations, speed, …) passes through.
@@ -76,9 +79,11 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
 
 - **The kiosk no longer decides whose speech counts.** Its OpenAI provider keeps the
   microphone open while the answer plays and relies on `interrupt_response: false` to
-  ignore the answer's own echo. With the forced VAD the provider interrupts and
-  answers whatever it hears, so a kiosk with weak echo cancellation can interrupt
-  itself. Lower the volume or raise the provider's VAD threshold if that happens.
+  ignore the answer's own echo — the relay now keeps it `false`, so the answer is not
+  interrupted by echo; the kiosk's own talk-over still cancels through
+  `response.cancel`. The provider's VAD does answer whatever it hears after the answer
+  ends, so a kiosk with weak echo cancellation can still talk to itself. Lower the
+  volume or raise the provider's VAD threshold if that happens.
 - **Manual turns (Ground Control following a speaker) are not honoured**: the server
   VAD takes the turns there too, and the kiosk's `input_audio_buffer.commit` passes
   through as is.

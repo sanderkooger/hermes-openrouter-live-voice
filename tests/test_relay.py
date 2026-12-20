@@ -68,7 +68,7 @@ def test_relay_rewrites_session_and_routes_tool_calls(tmp_path: Path) -> None:
             # client's turn detection is kept, but auto-response is forced on
             assert session["audio"]["input"]["turn_detection"]["silence_duration_ms"] == 500
             assert session["audio"]["input"]["turn_detection"]["create_response"] is True
-            assert session["audio"]["input"]["turn_detection"]["interrupt_response"] is True
+            assert session["audio"]["input"]["turn_detection"]["interrupt_response"] is False
             # tools replaced by ask_hermes only
             assert [t["name"] for t in session["tools"]] == ["ask_hermes"]
 
@@ -516,8 +516,8 @@ async def test_partial_session_update_keeps_the_first_ones_instructions(tmp_path
         await settle()
         full, partial = (e["session"] for e in up.sent)
         assert full["audio"]["input"]["turn_detection"] == {
-            "type": "server_vad", "create_response": True, "interrupt_response": True}
+            "type": "server_vad", "create_response": True, "interrupt_response": False}
         assert "Kiosk Kitchen" in full["instructions"] and full["tools"]
         assert partial == {"type": "realtime", "audio": {"input": {"turn_detection": {
             "type": "server_vad", "silence_duration_ms": 500,
-            "create_response": True, "interrupt_response": True}}}}
+            "create_response": True, "interrupt_response": False}}}}

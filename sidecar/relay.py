@@ -314,8 +314,13 @@ class RealtimeRelay:
             forced = turns.get("type") in (None, "server_vad", "semantic_vad")
             if forced:
                 turns.setdefault("type", "server_vad")
+                # Kiosk Satellite keeps the mic open while the answer plays and
+                # relies on interrupt_response: false to ignore the answer's own
+                # echo; its barge-in still arrives as its own response.cancel
+                # (forwarded while a response is active). Probed: Qwen accepts
+                # create_response: true with interrupt_response: false.
                 turns["create_response"] = True
-                turns["interrupt_response"] = True
+                turns["interrupt_response"] = False
             self._auto_response = forced
             audio_in["turn_detection"] = turns
         if first or audio_in:
