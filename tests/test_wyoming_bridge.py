@@ -114,6 +114,40 @@ async def test_synthesize_streams_pcm_and_records_text() -> None:
 
 
 @pytest.mark.asyncio
+async def test_transcribe_before_audio_answers_after_audio_stop() -> None:
+    """HA's Wyoming STT sends Transcribe(language=...) first, then the audio stream."""
+    seen: list[httpx.Request] = []
+    client = httpx.AsyncClient(transport=make_transport(seen))
+    port = free_port()
+    task = asyncio.create_task(
+        wb.serve("http://sidecar.test", "assistant", host="127.0.0.1", port=port, client=client)
+    )
+    try:
+        reader, writer = await connect(port)
+        await async_write_event(Transcribe(language="en").event(), writer)
+        try:
+            early = await asyncio.wait_for(async_read_event(reader), timeout=0.3)
+            raise AssertionError(f"bridge answered before audio: {early}")
+        except asyncio.TimeoutError:
+            pass  # correct: nothing to answer yet
+        await async_write_event(AudioStart(rate=16000, width=2, channels=1).event(), writer)
+        await async_write_event(
+            AudioChunk(rate=16000, width=2, channels=1, audio=b"\x01\x02" * 800).event(), writer
+        )
+        await async_write_event(AudioStop().event(), writer)
+
+        transcript = Transcript.from_event(await read_until(writer, reader, "transcript"))
+        assert transcript.text == "hello from wyoming"
+        assert not seen or seen[-1].url.path == "/api/stt"
+        writer.close()
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_audio_stream_transcribes_to_text() -> None:
     seen: list[httpx.Request] = []
     client = httpx.AsyncClient(transport=make_transport(seen))

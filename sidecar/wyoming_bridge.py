@@ -98,6 +98,11 @@ class BridgeHandler(AsyncEventHandler):
         self._width = 2
         self._channels = 1
         self._chunks: list[bytes] = []
+        # HA's Wyoming STT sends Transcribe(language=...) *before* AudioStart and
+        # waits for the Transcript after AudioStop. Other clients send Transcribe
+        # after AudioStop. Only answer once both have arrived.
+        self._transcribe_requested = False
+        self._audio_stopped = False
 
     async def handle_event(self, event: Event) -> bool:
         if Describe.is_type(event.type):
@@ -111,14 +116,20 @@ class BridgeHandler(AsyncEventHandler):
             start = AudioStart.from_event(event)
             self._rate, self._width, self._channels = start.rate, start.width, start.channels
             self._chunks = []
+            self._audio_stopped = False
             return True
         if AudioChunk.is_type(event.type):
             self._chunks.append(AudioChunk.from_event(event).audio)
             return True
         if AudioStop.is_type(event.type):
+            self._audio_stopped = True
+            if self._transcribe_requested:
+                await self._transcribe()
             return True
         if Transcribe.is_type(event.type):
-            await self._transcribe()
+            self._transcribe_requested = True
+            if self._audio_stopped:
+                await self._transcribe()
             return True
         log.debug("ignoring wyoming event %s", event.type)
         return True
@@ -169,6 +180,8 @@ class BridgeHandler(AsyncEventHandler):
         except (httpx.HTTPError, ValueError) as exc:
             log.warning("stt for %s failed: %s", self._persona, type(exc).__name__)
             text = ""
+        self._transcribe_requested = False
+        self._audio_stopped = False
         await self.write_event(Transcript(text=text).event())
 
 
