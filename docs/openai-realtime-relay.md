@@ -20,9 +20,12 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
    - **instructions** = the persona's instructions, plus the client's own instructions
      appended (Kiosk Satellite sends its kiosk name and area there);
    - **voice** = the persona's voice;
-   - **tools** = `ask_hermes` plus `end_conversation` (the kiosk's own local tool,
-     "call it when the user says goodbye … or asks you to stop listening"); any tool
-     list the client sent is replaced;
+   - **tools** = `ask_hermes` plus the client's own tools: Kiosk Satellite's local
+     `end_conversation` ("call it when the user says goodbye … or asks you to stop
+     listening") and, with its Tools setting on Home Assistant, its Home Assistant
+     MCP tools. Calls to the client's tools are forwarded to the client, which runs
+     them and sends the `function_call_output`; `ask_hermes` is the relay's own and
+     is never shown to the client;
    - **turn detection** = kept, but `create_response` is forced to `true` and
      `interrupt_response` to `false`: Qwen (Alibaba Model Studio, which OpenRouter
      fronts) never finishes a turn when a client uses OpenAI's userTurn mode
@@ -81,7 +84,7 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
    (`/p/<hermes_profile>/v1/chat/completions`) and returns the result as
    `function_call_output` plus a `response.create`. Those tool-call events are
    swallowed — the client never sees the tool, so it must not define an `ask_hermes`
-   tool itself.
+   tool itself. A call to one of the client's own tools is forwarded untouched.
    `end_conversation` (Kiosk Satellite's local tool, which the relay's tool list
    would otherwise drop) is offered by the relay, and when the model calls it the
    relay forwards the call to the client untouched: the kiosk's own toolbox runs it

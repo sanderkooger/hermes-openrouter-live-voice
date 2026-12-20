@@ -70,7 +70,7 @@ def test_relay_rewrites_session_and_routes_tool_calls(tmp_path: Path) -> None:
             assert session["audio"]["input"]["turn_detection"]["create_response"] is True
             assert session["audio"]["input"]["turn_detection"]["interrupt_response"] is False
             # tools replaced by ask_hermes only
-            assert [t["name"] for t in session["tools"]] == ["ask_hermes", "end_conversation"]
+            assert [t["name"] for t in session["tools"]] == ["ask_hermes", "ha_mcp", "end_conversation"]
 
             # session.updated passes through to the client
             up.feed({"type": "session.updated", "session": {}})
@@ -407,10 +407,10 @@ async def test_speak_does_not_stall_the_client_pump(tmp_path: Path) -> None:
 async def test_unknown_tool_does_not_stall_the_upstream_pump(tmp_path: Path) -> None:
     async with relaying(tmp_path) as (up, client, _):
         up.feed(CREATED)
-        up.feed(tool_call(name="ha_mcp"))
+        up.feed(tool_call(name="no_such_tool"))
         up.feed({"type": "response.output_audio.delta", "delta": B64})
         await settle()
-        assert outputs(up) == ["Unknown tool 'ha_mcp'."]
+        assert outputs(up) == ["Unknown tool 'no_such_tool'."]
         assert client.types()[-1] == "response.output_audio.delta"  # not stuck behind the call
         assert "response.create" not in up.types()  # the calling response is still open
         up.feed(DONE)
@@ -670,5 +670,41 @@ def test_end_conversation_goes_to_the_clients_own_tool(tmp_path: Path) -> None:
                 "output": '{"success": true}'}})
             deadline = time.monotonic() + 2
             while not any(e["type"] == "conversation.item.create" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+
+
+def test_client_offered_tools_are_kept_and_their_calls_go_to_the_client(tmp_path: Path) -> None:
+    """Tools the client offered (HA MCP, its local toolbox) stay in the tool list and
+    their calls are forwarded to the client to run."""
+    import time
+
+    upstreams: list[FakeUpstream] = []
+
+    async def factory(persona, settings, model):
+        upstreams.append(FakeUpstream())
+        return upstreams[-1]
+
+    with TestClient(make_app(tmp_path, factory)) as client:
+        with client.websocket_connect("/realtime?persona=assistant") as ws:
+            up = upstreams[0]
+            ws.send_json(SESSION_UPDATE)  # carries a client tool "ha_mcp"
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "session.update" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            sent = next(e for e in up.sent if e["type"] == "session.update")
+            assert [t["name"] for t in sent["session"]["tools"]] == [
+                "ask_hermes", "ha_mcp", "end_conversation"]
+            call = {"type": "response.function_call_arguments.done", "call_id": "c9",
+                    "name": "ha_mcp", "arguments": "{}"}
+            up.feed(call)
+            assert ws.receive_json() == call  # forwarded untouched: the client runs it
+            assert not any(e["type"] == "conversation.item.create" for e in up.sent)
+            ws.send_json({"type": "conversation.item.create", "item": {
+                "type": "function_call_output", "call_id": "c9", "output": "done"}})
+            ws.send_json({"type": "response.create"})
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "response.create" for e in up.sent):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)

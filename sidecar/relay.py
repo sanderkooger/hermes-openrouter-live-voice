@@ -119,6 +119,11 @@ class RealtimeRelay:
         self._calls: dict[str, _PendingCall] = {}
         self._call_names: dict[str, str] = {}
         self._seen_calls: set[str] = set()
+        # Tool names the client offered in its session.update (Kiosk Satellite's
+        # local toolbox: end_conversation, Home Assistant MCP tools). They are kept
+        # in the tool list and their calls are forwarded to the client, which runs
+        # them and sends the function_call_output itself.
+        self._client_tools: set[str] = set()
         # Every background task (delegates, deferred response.create), for teardown.
         self._jobs: set[asyncio.Task[None]] = set()
         self._last_client_type: str | None = None
@@ -287,6 +292,11 @@ class RealtimeRelay:
             self._turn_open = False
             await self._request_response(event)
             return
+        elif etype == "conversation.item.create":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call_output":
+                # The client answered one of its own tools: its reply is the answer.
+                self._turn_open = True
         if etype == "input_audio_buffer.append":
             event = self._gate_audio(event)
         await self._send_up(event)
@@ -423,7 +433,14 @@ class RealtimeRelay:
         if "voice" in session and self._persona.voice:  # older flat session shape
             session["voice"] = self._persona.voice
         if first or "tools" in session:
-            session["tools"] = [rt.build_delegate_tool(self._tool_name), _END_CONVERSATION_TOOL]
+            incoming = [t for t in (session.get("tools") or [])
+                        if isinstance(t, dict) and t.get("name")]
+            self._client_tools = {str(t["name"]) for t in incoming}
+            tools = [rt.build_delegate_tool(self._tool_name)]
+            tools += [t for t in incoming if t.get("name") != self._tool_name]
+            if _END_CONVERSATION_TOOL["name"] not in self._client_tools:
+                tools.append(_END_CONVERSATION_TOOL)
+            session["tools"] = tools
             session["tool_choice"] = "auto"
         session.setdefault("type", "realtime")
         turns_logged = (session.get("audio") or {}).get("input", {}).get("turn_detection")
@@ -512,14 +529,15 @@ class RealtimeRelay:
             self._call_names[parsed.call_id] = parsed.name
         elif isinstance(parsed, rt.FunctionCall):
             name = parsed.name or self._call_names.get(parsed.call_id)
-            if name == _END_CONVERSATION_TOOL["name"]:
-                # Kiosk Satellite's own local tool: its toolbox runs it and the
-                # kiosk ends the conversation itself (a clean end — closing the
-                # socket made it show a "connection closed" error). Forward it.
+            if name is not None and name != self._tool_name and (
+                    name in self._client_tools or name == _END_CONVERSATION_TOOL["name"]):
+                # The client offered this tool itself (its local toolbox:
+                # end_conversation, Home Assistant MCP tools): forward the call
+                # untouched, the client runs it and sends its function_call_output.
                 await self._send_client(event)
                 return
             await self._on_function_call(parsed)
-            return  # never forward tool-call events: the relay owns the tool loop
+            return  # never forward the relay's own tool calls: it owns that loop
         await self._send_client(event)
 
     async def _on_function_call(self, call: rt.FunctionCall) -> None:
