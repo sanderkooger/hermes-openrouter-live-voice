@@ -62,7 +62,12 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
    - provider errors for `response.cancel`, `conversation.item.truncate` and
      `input_audio_buffer.speech_stopped` are swallowed because they only come from
      those races and the relay already acted on the intent.
-4. Streams audio both ways untouched (`input_audio_buffer.append`, audio deltas).
+4. Streams audio both ways untouched (`input_audio_buffer.append`, audio deltas),
+   except a noise gate on the incoming side: once there is a little history, chunks
+   below 2× the room's noise floor (a low percentile of the last seconds) are sent
+   as silence — Qwen's VAD otherwise answers background noise as an empty turn
+   ("I'm here. What can I do for you?" to nothing). Speech passes untouched;
+   `NOISE_GATE=0` disables it.
    The relay logs what the model heard and said (`heard: …` on the user
    transcription completed event, `said: …` on the answer transcript done event) so
    the sidecar log shows each turn's text.

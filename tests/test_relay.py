@@ -585,3 +585,43 @@ def test_relay_logs_what_it_heard_and_said(tmp_path: Path, caplog: pytest.LogCap
                 assert ws.receive_json()["type"] == "response.output_audio_transcript.done"
     assert "heard: what is the time in tokyo" in caplog.text
     assert "said: It is nine." in caplog.text
+
+
+def _pcm_amplitude(amplitude: int, samples: int = 2400) -> str:
+    import array
+    import base64
+    return base64.b64encode(array.array("h", [amplitude] * samples).tobytes()).decode()
+
+
+def test_noise_gate_silences_the_room_floor(tmp_path: Path) -> None:
+    """Chunks at the room's noise floor go upstream as silence; speech passes."""
+    import time
+
+    upstreams: list[FakeUpstream] = []
+
+    async def factory(persona, settings, model):
+        upstreams.append(FakeUpstream())
+        return upstreams[-1]
+
+    with TestClient(make_app(tmp_path, factory)) as client:
+        with client.websocket_connect("/realtime?persona=assistant") as ws:
+            up = upstreams[0]
+            ws.send_json(SESSION_UPDATE)
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "session.update" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            quiet, loud = _pcm_amplitude(300), _pcm_amplitude(5000)
+            for _ in range(20):
+                ws.send_json({"type": "input_audio_buffer.append", "audio": quiet})
+            ws.send_json({"type": "input_audio_buffer.append", "audio": loud})
+            deadline = time.monotonic() + 3
+            while not any(e["type"] == "input_audio_buffer.append" and e["audio"] == loud
+                          for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            appends = [e["audio"] for e in up.sent if e["type"] == "input_audio_buffer.append"]
+            import base64
+            zeros = base64.b64encode(b"\x00" * 4800).decode()
+            assert appends[-1] == loud   # speech passes untouched
+            assert appends[-2] == zeros  # the room's floor goes as silence

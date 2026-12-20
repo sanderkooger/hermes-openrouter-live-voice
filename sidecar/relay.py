@@ -23,10 +23,16 @@ of the conversation.
 
 from __future__ import annotations
 
+import array
 import asyncio
+import base64
 import json
 import logging
+import math
+import os
+import sys
 import time
+from collections import deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
@@ -65,6 +71,17 @@ _UNSUPPORTED_CLIENT_EVENTS = frozenset({"conversation.item.delete", "conversatio
 _IGNORED_ERROR_PARAMS = frozenset({
     "response.cancel", "conversation.item.truncate", "input_audio_buffer.speech_stopped",
 })
+
+# Noise gate for the incoming microphone audio. Qwen's server VAD answers whatever
+# it hears as a turn — background noise comes out as an empty transcript and the
+# "I'm here. What can I do for you?" greeting. Chunks below this multiple of the
+# room's floor (a low percentile of the last seconds) go to the provider as
+# silence, so its VAD stays quiet. NOISE_GATE=0 turns it off.
+_GATE_FACTOR = 2.0
+_GATE_WINDOW = 120       # chunks kept for the room's floor (~2-12 s of audio)
+_GATE_MIN_CHUNKS = 15    # enough history to know the room before gating
+_GATE_ABS_MIN = 25.0     # rms below this: the room is silent, gate nothing
+_NOISE_GATE = os.environ.get("NOISE_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 @dataclass
@@ -114,6 +131,7 @@ class RealtimeRelay:
         # The client is being shown a placeholder response while Hermes works.
         self._hold_open = False
         self._holds = 0
+        self._levels: deque[float] = deque(maxlen=_GATE_WINDOW)
 
     async def run(self) -> str:
         """Bridge until either side closes. Always closes the upstream socket."""
@@ -242,7 +260,37 @@ class RealtimeRelay:
                 return
             await self._request_response(event)
             return
+        if etype == "input_audio_buffer.append":
+            event = self._gate_audio(event)
         await self._send_up(event)
+
+    def _gate_audio(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Send the room's noise to the provider as silence (Qwen's VAD answers noise)."""
+        if not _NOISE_GATE:
+            return event
+        audio = event.get("audio")
+        if not isinstance(audio, str) or not audio:
+            return event
+        try:
+            pcm = base64.b64decode(audio)
+        except ValueError:
+            return event
+        n = len(pcm) - (len(pcm) % 2)
+        if n < 2:
+            return event
+        samples = array.array("h")
+        samples.frombytes(pcm[:n])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        level = math.sqrt(sum(s * s for s in samples) / len(samples))
+        self._levels.append(level)
+        if len(self._levels) < _GATE_MIN_CHUNKS:
+            return event  # the room is still being measured
+        floor = sorted(self._levels)[len(self._levels) // 5]
+        if floor >= _GATE_ABS_MIN and level < floor * _GATE_FACTOR:
+            log.debug("%s: noise gate: chunk rms %.0f under floor %.0f", self._label, level, floor)
+            return {**event, "audio": base64.b64encode(b"\x00" * len(pcm)).decode()}
+        return event
 
     def _stale_cancel(self) -> bool:
         """The client's cancel raced the forced VAD and would hit the wrong response.
