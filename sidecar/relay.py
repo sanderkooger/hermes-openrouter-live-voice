@@ -54,6 +54,7 @@ class RealtimeRelay:
         self._tool_name = persona.delegate_tool_name
         self._calls: dict[str, _PendingCall] = {}
         self._seen_calls: set[str] = set()
+        self._last_client_type: str | None = None
         # Set while no response is active upstream (a response.create is only
         # accepted when none is running).
         self._idle = asyncio.Event()
@@ -95,6 +96,8 @@ class RealtimeRelay:
 
     async def _from_client(self, event: dict[str, Any]) -> None:
         etype = event.get("type")
+        if etype != "input_audio_buffer.append":
+            self._last_client_type = str(etype)
         if etype == "session.update":
             event = self._rewrite_session_update(event)
         elif etype == "response.cancel":
@@ -149,6 +152,12 @@ class RealtimeRelay:
             self._idle.clear()
         elif isinstance(parsed, rt.ResponseDone):
             self._idle.set()
+        elif isinstance(parsed, rt.UpstreamError):
+            raw_err = event.get("error")
+            err: dict[str, Any] = raw_err if isinstance(raw_err, dict) else {}
+            log.warning("%s: upstream error after client %s: %s (code=%s param=%s type=%s)",
+                        self._label, self._last_client_type or "?", parsed.message,
+                        err.get("code"), err.get("param"), err.get("type"))
         elif isinstance(parsed, rt.FunctionCall):
             await self._on_function_call(parsed)
             return  # never forward tool-call events: the relay owns the tool loop
