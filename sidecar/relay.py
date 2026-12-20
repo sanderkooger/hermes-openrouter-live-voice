@@ -110,6 +110,12 @@ class RealtimeRelay:
             instructions = f"{instructions}\n\n{client_instructions}"
         session["instructions"] = instructions
         audio = dict(session.get("audio") or {})
+        audio_in = dict(audio.get("input") or {})
+        # OpenRouter's realtime endpoint rejects audio.input.transcription ("not
+        # supported on this realtime endpoint") — clients that set one (Kiosk
+        # Satellite does, for its overlay) must not break the session.
+        audio_in.pop("transcription", None)
+        audio["input"] = audio_in
         output = dict(audio.get("output") or {})
         if self._persona.voice:
             output["voice"] = self._persona.voice
