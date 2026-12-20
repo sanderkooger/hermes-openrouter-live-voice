@@ -41,7 +41,12 @@ def build_info(persona: str, voice: str | None = None,
                languages: list[str] | None = None) -> Info:
     """What HA discovers when it connects: one ASR model and one TTS voice (the persona)."""
     attribution = Attribution(name=APP_NAME, url=PROJECT_URL)
-    langs = languages or ["en"]
+    # The Qwen voice/ASR family covers these; Dutch and Ukrainian work in practice
+    # too even though Qwen's official list leaves them out.
+    langs = languages or [
+        "en", "nl", "fr", "de", "es", "it", "pt", "ru", "uk", "ar",
+        "zh", "ja", "ko", "th", "vi", "id",
+    ]
     return Info(
         asr=[
             AsrProgram(

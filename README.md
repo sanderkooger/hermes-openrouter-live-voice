@@ -234,7 +234,7 @@ Home Assistant Assist pipeline — same voice, same key, one service:
   persona's voice (`voice: Emily_v3.1` in the persona YAML); override with
   `tts_model:`.
 - `POST /api/stt?persona=assistant` — a WAV body → `{"text": "..."}`. Default model
-  `openai/whisper-1`; override with `stt_model:`.
+  `qwen/qwen-audio-3.1-asr-flash`; override with `stt_model:`.
 
 `python -m sidecar.wyoming_bridge --persona assistant --port 10310` speaks the Wyoming
 protocol in front of those two endpoints (package `wyoming`, already a dependency).

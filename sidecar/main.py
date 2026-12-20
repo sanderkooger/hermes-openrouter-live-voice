@@ -35,7 +35,7 @@ REALTIME_MODELS_TTL_S = 300.0
 
 # Turn-based helpers (POST /api/tts, POST /api/stt for Wyoming / Assist pipelines).
 DEFAULT_TTS_MODEL = "qwen/qwen-audio-3.1-tts-flash"  # voices are qwen v3.1 names (Emily_v3.1, ...)
-DEFAULT_STT_MODEL = "openai/whisper-1"
+DEFAULT_STT_MODEL = "qwen/qwen-audio-3.1-asr-flash"
 TTS_MAX_CHARS = 4000
 STT_MAX_BYTES = 25 * 1024 * 1024
 TTS_PCM_RATE = 24000  # OpenRouter returns 16-bit little-endian mono PCM at 24 kHz

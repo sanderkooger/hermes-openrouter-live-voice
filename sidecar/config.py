@@ -132,7 +132,7 @@ class PersonaFile(BaseModel):
     transcription_model: str | None = None
     # Optional: TTS model for POST /api/tts (default qwen/qwen-audio-3.1-tts-flash).
     tts_model: str | None = None
-    # Optional: STT model for POST /api/stt (default openai/whisper-1).
+    # Optional: STT model for POST /api/stt (default qwen/qwen-audio-3.1-asr-flash).
     stt_model: str | None = None
     # Optional `audio.input.turn_detection` override for every model of this persona
     # (e.g. {type: server_vad, silence_duration_ms: 1200}); per-model entries may override.

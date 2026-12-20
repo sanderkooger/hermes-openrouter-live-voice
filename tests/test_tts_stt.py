@@ -88,7 +88,7 @@ def test_stt_sends_wav_and_returns_text(tmp_path: Path) -> None:
     assert request.url == "https://openrouter.ai/api/v1/audio/transcriptions"
     assert request.headers["authorization"] == f"Bearer {OR_KEY}"
     body = request.content
-    assert b'name="model"' in body and b"openai/whisper-1" in body
+    assert b'name="model"' in body and b"qwen/qwen-audio-3.1-asr-flash" in body
     assert b'filename="audio.wav"' in body
     assert b"RIFF....WAVEfmt " in body
 
