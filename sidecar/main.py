@@ -418,9 +418,22 @@ def create_app(
         provider with a custom endpoint). The persona comes from ?persona= or, when
         a client only knows a model field (?model=<something>), from that value.
         """
+        # Same check as /ws: without it any website open in a LAN browser could
+        # connect here and drive the agent. Native apps send no Origin and pass.
+        if not origin_allowed(ws.headers.get("origin"), ws.headers.get("host"), settings.allowed_origins):
+            log.warning("rejected realtime relay WebSocket from foreign origin %r",
+                        ws.headers.get("origin"))
+            await ws.close(1008)  # before accept -> HTTP 403
+            return
         await ws.accept()
-        name = (ws.query_params.get("persona") or ws.query_params.get("model")
-                or settings.default_persona or "").strip()
+        name = (ws.query_params.get("persona") or "").strip()
+        if not name:
+            # ?model= names a persona only when it is one: Kiosk Satellite appends
+            # its own model (&model=gpt-realtime) to an endpoint without a query.
+            model = (ws.query_params.get("model") or "").strip()
+            known = registry.get(model) is not None or registry.problem_for(model) is not None
+            name = model if model and (known or not settings.default_persona) else (
+                settings.default_persona or "")
         persona = registry.get(name)
         if persona is None:
             problem = registry.problem_for(name)

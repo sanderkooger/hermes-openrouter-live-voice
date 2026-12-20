@@ -9,10 +9,16 @@ voice, adds the ``ask_hermes`` tool, and answers its function calls through Herm
 The client connects, sends its own ``session.update`` (OpenAI schema) and streams
 audio with ``input_audio_buffer.append``. The relay rewrites that session update:
 instructions stay the persona's (the client's own instructions are appended), the
-voice stays the persona's, and the tool list is replaced by ``ask_hermes``. Everything
-else — turn detection, transcription, truncation, cancels — passes through unchanged.
+voice stays the persona's, the tool list is replaced by ``ask_hermes`` and the turn
+detection is forced to an auto-responding server VAD (the only mode Qwen answers in).
+
+Because the provider now takes the turns, the relay also owns ``response.create``:
+it tracks whether a response is running or about to start and forwards, delays or
+drops the client's own turn cues accordingly (see :meth:`RealtimeRelay._from_client`).
 Function calls for ``ask_hermes`` are answered here and never shown to the client
-(so the client must not offer that tool itself).
+(so the client must not offer that tool itself). While Hermes works the client is
+shown a placeholder response ("tool hold") so it does not take the pause for the end
+of the conversation.
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +40,19 @@ from .pipeline import CANCELLED_OUTPUT, Delegate
 
 log = logging.getLogger("hermes_live_voice.relay")
 
-_RESPONSE_IDLE_WAIT_S = 10.0
+# How long a response.create of the relay's own waits for a running response to end.
+# A tool answer waits longer: an answer to something the user said meanwhile may
+# still be streaming, and a response.create sent over it is refused and never retried.
+_SPEAK_IDLE_WAIT_S = 10.0
+_TOOL_IDLE_WAIT_S = 30.0
+# After the provider reports speech_stopped its forced VAD starts the answer itself;
+# until response.created arrives (or this long passes) a client turn cue is held back.
+_AUTO_RESPONSE_WAIT_S = 3.0
+# How long a forwarded response.create may take to show up as response.created.
+_CREATE_ACK_WAIT_S = 5.0
+# A client response.cancel this soon after the answer to the user's turn started,
+# with no speech since, was meant for the answer before it (see _stale_cancel).
+_STALE_CANCEL_S = 1.0
 
 # Client events OpenRouter's realtime endpoint rejects (probed: conversation.item.delete
 # answers invalid_request_error code=invalid_value param=conversation.item.delete).
@@ -51,6 +71,7 @@ _IGNORED_ERROR_PARAMS = frozenset({
 class _PendingCall:
     task: asyncio.Task[None]
     output_sent: bool = False
+    answering: bool = False  # the response.create for its output went out
 
 
 class RealtimeRelay:
@@ -65,12 +86,33 @@ class RealtimeRelay:
         self._label = label
         self._tool_name = persona.delegate_tool_name
         self._calls: dict[str, _PendingCall] = {}
+        self._call_names: dict[str, str] = {}
         self._seen_calls: set[str] = set()
+        # Every background task (delegates, deferred response.create), for teardown.
+        self._jobs: set[asyncio.Task[None]] = set()
         self._last_client_type: str | None = None
+        self._client_lock = asyncio.Lock()
+        self._session_sent = False
+        # The session runs the forced auto-responding VAD (set by the session rewrite).
+        self._auto_response = False
         # Set while no response is active upstream (a response.create is only
         # accepted when none is running).
         self._idle = asyncio.Event()
         self._idle.set()
+        # A response.created is expected until these monotonic times: a
+        # response.create was just forwarded / the forced VAD is about to answer a
+        # finished turn.
+        self._request_until = 0.0
+        self._vad_until = 0.0
+        self._created = 0  # response.created events seen
+        self._last_created_at = 0.0
+        self._speech_since_created = False
+        self._auto_created = False  # the running response is the VAD's own
+        self._changed = asyncio.Event()  # wakes _wait_until when the above change
+        self._cue_pending = False
+        # The client is being shown a placeholder response while Hermes works.
+        self._hold_open = False
+        self._holds = 0
 
     async def run(self) -> str:
         """Bridge until either side closes. Always closes the upstream socket."""
@@ -82,12 +124,58 @@ class RealtimeRelay:
         finally:
             # Close upstream FIRST: this is what stops billing.
             await self._up.close()
-            tasks = [up_task, down_task, *(c.task for c in self._calls.values())]
+            tasks = [up_task, down_task, *self._jobs]
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self._calls.clear()
+
+    def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro, name=f"{self._label}-{name}")
+        self._jobs.add(task)
+        task.add_done_callback(self._jobs.discard)
+        return task
+
+    # -- response bookkeeping
+
+    def _expect_until(self) -> float:
+        return max(self._request_until, self._vad_until)
+
+    def _expecting(self) -> bool:
+        return time.monotonic() < self._expect_until()
+
+    def _busy(self) -> bool:
+        """A response is running upstream or about to start."""
+        return not self._idle.is_set() or self._expecting()
+
+    async def _wait_until(self, predicate: Callable[[], bool], timeout: float) -> bool:
+        """Wait for ``predicate``; it is re-checked on every state change and when
+        the expectation window runs out. False when ``timeout`` passed first."""
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            now = time.monotonic()
+            if now >= deadline:
+                return False
+            expect = self._expect_until()
+            wake = min(deadline, expect) if expect > now else deadline
+            self._changed.clear()
+            try:
+                await asyncio.wait_for(self._changed.wait(), wake - now)
+            except TimeoutError:
+                pass
+        return True
+
+    async def _request_response(self, event: dict[str, Any] | None = None) -> None:
+        # Marked before the send: nobody else may ask for a response until this one
+        # shows up as response.created, is refused, or the window runs out.
+        self._request_until = time.monotonic() + _CREATE_ACK_WAIT_S
+        await self._send_up(event or rt.build_response_create())
+
+    async def _respond_when_free(self, timeout: float) -> None:
+        """Ask for a response once none is running (or anyway after ``timeout``)."""
+        await self._wait_until(lambda: not self._busy(), timeout)
+        await self._request_response()
 
     # -- client -> upstream
 
@@ -107,6 +195,7 @@ class RealtimeRelay:
                 await self._from_client(event)
 
     async def _from_client(self, event: dict[str, Any]) -> None:
+        """Nothing in here may wait for upstream state: audio keeps arriving."""
         etype = event.get("type")
         if etype != "input_audio_buffer.append":
             self._last_client_type = str(etype)
@@ -116,6 +205,9 @@ class RealtimeRelay:
         if etype == "session.update":
             event = self._rewrite_session_update(event)
         elif etype == "response.cancel":
+            if self._stale_cancel():
+                log.debug("%s: dropping stale client response.cancel", self._label)
+                return
             await self._cancel_calls()
             if self._idle.is_set():
                 # No response is running (the forced-VAD answer already ended or
@@ -132,35 +224,79 @@ class RealtimeRelay:
             if isinstance(instructions, str) and instructions.strip():
                 await self._speak(instructions)
                 return
-            # Plain turn cue (Kiosk Satellite's userTurn re-ask after it cancelled
-            # an auto-started answer): only when nothing is answering already —
-            # Qwen refuses a second response.create with invalid_value.
+            # Plain turn cue (Kiosk Satellite's userTurn: sent after speech_stopped,
+            # or after it cancelled an answer). The forced VAD answers the turn
+            # itself, so the cue is redundant unless that answer does not come.
             if not self._idle.is_set():
+                # Qwen refuses a second response.create with invalid_value.
                 log.debug("%s: dropping response.create while a response is active", self._label)
                 return
-        await self._up.send(event)
+            if self._expecting():
+                # The answer is about to start (speech_stopped just passed, or the
+                # relay asked for one): forwarding now would be refused or answer
+                # the turn twice. Decide once response.created came or did not.
+                if not self._cue_pending:
+                    self._cue_pending = True
+                    self._spawn(self._turn_cue(event), "cue")
+                return
+            await self._request_response(event)
+            return
+        await self._send_up(event)
+
+    def _stale_cancel(self) -> bool:
+        """The client's cancel raced the forced VAD and would hit the wrong response.
+
+        Kiosk Satellite cancels "the answer still open" when speech stops. If that
+        answer ended and the VAD's answer to the new turn started while the cancel
+        was on its way, forwarding it would cancel the answer the user is waiting
+        for, and nobody would ask again. A real barge-in always has a
+        speech_started after the response began.
+        """
+        return (not self._idle.is_set() and self._auto_created
+                and not self._speech_since_created
+                and time.monotonic() - self._last_created_at < _STALE_CANCEL_S)
+
+    async def _turn_cue(self, event: dict[str, Any]) -> None:
+        try:
+            seen = self._created
+            await self._wait_until(lambda: self._created != seen or not self._expecting(),
+                                   _CREATE_ACK_WAIT_S)
+            if self._created != seen or self._busy():
+                log.debug("%s: dropping response.create (the turn is already answered)",
+                          self._label)
+                return
+            # The VAD did not answer after all: the client's cue is the answer.
+            await self._request_response(event)
+        finally:
+            self._cue_pending = False
 
     async def _speak(self, instructions: str) -> None:
         """Client asked for one specific spoken answer (kiosk speak()/start message)."""
-        await self._up.send({
+        await self._send_up({
             "type": "conversation.item.create",
             "item": {"type": "message", "role": "system",
                      "content": [{"type": "input_text", "text": instructions}]},
         })
-        try:
-            await asyncio.wait_for(self._idle.wait(), _RESPONSE_IDLE_WAIT_S)
-        except TimeoutError:
-            pass
-        await self._send_up(rt.build_response_create())
+        # In the background: waiting here would stall the client's audio and cancels.
+        self._spawn(self._respond_when_free(_SPEAK_IDLE_WAIT_S), "speak")
 
     def _rewrite_session_update(self, event: dict[str, Any]) -> dict[str, Any]:
-        """Keep the persona's instructions/voice/tools; keep the client's other settings."""
+        """Keep the persona's instructions/voice/tools; keep the client's other settings.
+
+        The first update is completed with everything the persona needs. A later one
+        (Kiosk Satellite sends a partial update to switch its turn detection) only
+        has the fields it carries rewritten, so it cannot wipe the first one's
+        instructions.
+        """
         session = dict(event.get("session") or {})
-        instructions = self._persona.instructions
-        client_instructions = str(session.get("instructions") or "").strip()
-        if client_instructions:
-            instructions = f"{instructions}\n\n{client_instructions}"
-        session["instructions"] = instructions
+        first = not self._session_sent
+        self._session_sent = True
+        if first or "instructions" in session:
+            instructions = self._persona.instructions
+            client_instructions = str(session.get("instructions") or "").strip()
+            if client_instructions:
+                instructions = f"{instructions}\n\n{client_instructions}"
+            session["instructions"] = instructions
         audio = dict(session.get("audio") or {})
         audio_in = dict(audio.get("input") or {})
         # OpenRouter's realtime endpoint rejects audio.input.transcription ("not
@@ -170,35 +306,47 @@ class RealtimeRelay:
         # Qwen (Alibaba Model Studio) never finishes a turn when the client sets
         # OpenAI's userTurn mode (create_response: false): no speech_stopped, no
         # response, and the client's own response.create is refused with
-        # invalid_value. Force the plain auto-respond VAD the web client uses.
-        turns = audio_in.get("turn_detection")
-        turns = dict(turns) if isinstance(turns, dict) else {"type": "server_vad"}
-        if turns.get("type") in (None, "server_vad", "semantic_vad"):
-            turns.setdefault("type", "server_vad")
-            turns["create_response"] = True
-            turns["interrupt_response"] = True
-        audio_in["turn_detection"] = turns
-        audio["input"] = audio_in
+        # invalid_value. Force the plain auto-respond VAD the web client uses —
+        # also when the client turns detection off (turn_detection: null).
+        if first or "turn_detection" in audio_in:
+            turns = audio_in.get("turn_detection")
+            turns = dict(turns) if isinstance(turns, dict) else {"type": "server_vad"}
+            forced = turns.get("type") in (None, "server_vad", "semantic_vad")
+            if forced:
+                turns.setdefault("type", "server_vad")
+                turns["create_response"] = True
+                turns["interrupt_response"] = True
+            self._auto_response = forced
+            audio_in["turn_detection"] = turns
+        if first or audio_in:
+            audio["input"] = audio_in
         output = dict(audio.get("output") or {})
-        if self._persona.voice:
+        if self._persona.voice and (first or "voice" in output):
             output["voice"] = self._persona.voice
-        audio["output"] = output
-        session["audio"] = audio
+        if first or output:
+            audio["output"] = output
+        if first or audio:
+            session["audio"] = audio
         if "voice" in session and self._persona.voice:  # older flat session shape
             session["voice"] = self._persona.voice
-        session["tools"] = [rt.build_delegate_tool(self._tool_name)]
-        session["tool_choice"] = "auto"
+        if first or "tools" in session:
+            session["tools"] = [rt.build_delegate_tool(self._tool_name)]
+            session["tool_choice"] = "auto"
         session.setdefault("type", "realtime")
         return {"type": "session.update", "session": session}
 
     async def _cancel_calls(self) -> None:
         """Client interrupted (barge-in sent response.cancel): settle pending tool calls."""
-        for call_id, pending in list(self._calls.items()):
+        calls, self._calls = self._calls, {}
+        for call_id, pending in calls.items():
             if not pending.task.done():
-                pending.task.cancel()
+                pending.task.cancel()  # still in _jobs, so run() awaits it
             if not pending.output_sent:
                 pending.output_sent = True
                 await self._send_up(rt.build_function_call_output(call_id, CANCELLED_OUTPUT))
+        # The cancel was for the placeholder: its response.done is what lets the
+        # client carry on (Kiosk Satellite waits for it before its next turn).
+        await self._close_hold("cancelled")
 
     # -- upstream -> client
 
@@ -207,15 +355,39 @@ class RealtimeRelay:
             await self._from_upstream(event)
 
     async def _from_upstream(self, event: dict[str, Any]) -> None:
+        """Nothing in here may wait for upstream state: this is what reads it."""
         parsed = rt.parse_server_event(event)
         if isinstance(parsed, rt.ResponseCreated):
+            now = time.monotonic()
+            self._auto_created = self._auto_response and now >= self._request_until
             self._idle.clear()
+            self._request_until = self._vad_until = 0.0
+            self._created += 1
+            self._last_created_at = now
+            self._speech_since_created = False
+            self._hold_open = False  # a real response takes the placeholder's place
+            self._changed.set()
         elif isinstance(parsed, rt.ResponseDone):
             self._idle.set()
+            self._changed.set()
+            await self._send_client(event)
+            if any(not call.answering for call in self._calls.values()):
+                await self._open_hold()
+            return
+        elif isinstance(parsed, rt.SpeechStarted):
+            self._speech_since_created = True
+        elif isinstance(parsed, rt.SpeechStopped):
+            if self._auto_response:
+                self._vad_until = time.monotonic() + _AUTO_RESPONSE_WAIT_S
+                self._changed.set()
         elif isinstance(parsed, rt.UpstreamError):
             raw_err = event.get("error")
             err: dict[str, Any] = raw_err if isinstance(raw_err, dict) else {}
             param = str(err.get("param") or "")
+            if param == "response.create":
+                # Refused: no response.created will follow this one.
+                self._request_until = 0.0
+                self._changed.set()
             # Races the forced-VAD flow creates: a client cancel/truncate that
             # arrives just after the provider already ended the response. The
             # provider answers invalid_value, which Kiosk Satellite would show
@@ -227,6 +399,9 @@ class RealtimeRelay:
             log.warning("%s: upstream error after client %s: %s (code=%s param=%s type=%s)",
                         self._label, self._last_client_type or "?", parsed.message,
                         err.get("code"), param or None, err.get("type"))
+        elif isinstance(parsed, rt.FunctionCallStarted):
+            # Some providers leave the name out of function_call_arguments.done.
+            self._call_names[parsed.call_id] = parsed.name
         elif isinstance(parsed, rt.FunctionCall):
             await self._on_function_call(parsed)
             return  # never forward tool-call events: the relay owns the tool loop
@@ -236,16 +411,19 @@ class RealtimeRelay:
         if call.call_id in self._seen_calls:
             return  # arguments.done and output_item.done both report the same call
         self._seen_calls.add(call.call_id)
-        name = call.name or ""
+        name = call.name or self._call_names.pop(call.call_id, None) or self._tool_name
         if name != self._tool_name:
             log.warning("%s: model called unknown tool %r", self._label, name)
             await self._send_up(rt.build_function_call_output(call.call_id, f"Unknown tool {name!r}."))
-            await self._answer_when_idle()
+            # In the background: the response that made the call is still open, and
+            # only this pump can read the response.done that ends it.
+            self._spawn(self._respond_when_free(_TOOL_IDLE_WAIT_S), "unknown-tool")
             return
         task_text = rt.parse_delegate_arguments(call.arguments)
-        task = asyncio.create_task(self._run_delegate(call.call_id, task_text),
-                                   name=f"{self._label}-delegate")
+        task = self._spawn(self._run_delegate(call.call_id, task_text), "delegate")
         self._calls[call.call_id] = _PendingCall(task)
+        if self._idle.is_set():
+            await self._open_hold()  # the response.done came before the call
 
     async def _run_delegate(self, call_id: str, task_text: str) -> None:
         try:
@@ -261,18 +439,52 @@ class RealtimeRelay:
                 return  # interrupted: _cancel_calls already settled this call
             pending.output_sent = True
             await self._send_up(rt.build_function_call_output(call_id, result.text))
-            await self._answer_when_idle()
+            # The response that issued the call may still be finishing, or one for
+            # something the user said meanwhile is running.
+            await self._wait_until(lambda: not self._busy(), _TOOL_IDLE_WAIT_S)
+            pending.answering = True
+            seen = self._created
+            await self._request_response()
+            if not await self._wait_until(lambda: self._created != seen, _CREATE_ACK_WAIT_S):
+                log.warning("%s: no response to the tool output started", self._label)
+            if self._calls.get(call_id) is pending:
+                del self._calls[call_id]
+            if not self._calls:
+                # Normally a no-op: the answer's response.created replaced the
+                # placeholder. If none started, end it here, or the client waits on
+                # a response that never finishes.
+                await self._close_hold("completed")
         finally:
             current = self._calls.get(call_id)
             if current is not None and current.task is asyncio.current_task():
                 del self._calls[call_id]
 
-    async def _answer_when_idle(self) -> None:
-        try:
-            await asyncio.wait_for(self._idle.wait(), _RESPONSE_IDLE_WAIT_S)
-        except TimeoutError:
-            pass
-        await self._send_up(rt.build_response_create())
+    # -- tool hold
+
+    # Kiosk Satellite ends a conversation after a few quiet seconds (10 by default)
+    # unless a response is open or one of its own tools runs. It never sees the
+    # relay's tool call, so a Hermes task longer than that would be hung up on.
+    # Between the response.done of the response that called the tool and the
+    # response.created of the one that answers it, the client is shown a response
+    # of the relay's own. A client response.cancel for it cancels the Hermes call.
+
+    def _hold_event(self, etype: str, status: str) -> dict[str, Any]:
+        return {"type": etype, "response": {
+            "object": "realtime.response", "id": f"resp_relay_tool_{self._holds}",
+            "status": status, "output": []}}
+
+    async def _open_hold(self) -> None:
+        if self._hold_open:
+            return
+        self._hold_open = True
+        self._holds += 1
+        await self._send_client(self._hold_event("response.created", "in_progress"))
+
+    async def _close_hold(self, status: str) -> None:
+        if not self._hold_open:
+            return
+        self._hold_open = False
+        await self._send_client(self._hold_event("response.done", status))
 
     # -- send helpers
 
@@ -286,7 +498,9 @@ class RealtimeRelay:
 
     async def _send_client(self, event: dict[str, Any]) -> None:
         try:
-            await self._ws.send_json(event)
+            # Both pumps and the delegate tasks send to the client.
+            async with self._client_lock:
+                await self._ws.send_json(event)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - client may already be gone
