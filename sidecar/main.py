@@ -12,14 +12,16 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import FastAPI, Query, WebSocket
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Query, Request, WebSocket
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from . import APP_NAME, __version__
 from .config import (
-    ModelSelectionError, Persona, PersonaRegistry, Settings, is_model_slug, load_personas,
+    ModelSelectionError, Persona, PersonaRegistry, Settings, is_model_slug, is_safe_voice,
+    load_personas,
 )
 from .delegate import HermesDelegate
 from .pipeline import Upstream, VoiceSession
@@ -30,6 +32,19 @@ log = logging.getLogger("hermes_live_voice")
 UpstreamFactory = Callable[[Persona, Settings, str], Awaitable[Upstream]]
 
 REALTIME_MODELS_TTL_S = 300.0
+
+# Turn-based helpers (POST /api/tts, POST /api/stt for Wyoming / Assist pipelines).
+DEFAULT_TTS_MODEL = "qwen/qwen-audio-3.1-tts-flash"  # voices are qwen v3.1 names (Emily_v3.1, ...)
+DEFAULT_STT_MODEL = "openai/whisper-1"
+TTS_MAX_CHARS = 4000
+STT_MAX_BYTES = 25 * 1024 * 1024
+TTS_PCM_RATE = 24000  # OpenRouter returns 16-bit little-endian mono PCM at 24 kHz
+
+
+class _TTSBody(BaseModel):
+    persona: str
+    text: str = Field(min_length=1, max_length=TTS_MAX_CHARS)
+    voice: str | None = None
 
 _SECRET_RE = re.compile(r"(sk-or-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+|(Bearer\s+)[^\s\"',]+", re.IGNORECASE)
 
@@ -240,6 +255,78 @@ def create_app(
                                 status_code=502, headers=headers)
         models_cache[who.name] = (time.monotonic(), models)
         return JSONResponse({"data": models, "cached": False}, headers=headers)
+
+    @app.post("/api/tts")
+    async def tts(body: _TTSBody) -> Response:
+        """Text -> speech with a persona's voice: raw 24 kHz 16-bit mono PCM.
+
+        Feeds the Wyoming bridge (Home Assistant Assist pipelines, turn based).
+        """
+        who = registry.get(body.persona)
+        if who is None:
+            return JSONResponse({"error": "Unknown persona."}, status_code=404)
+        voice = (body.voice or "").strip() or who.voice or ""
+        if voice and not is_safe_voice(voice):
+            return JSONResponse({"error": "Invalid voice name."}, status_code=400)
+        payload: dict[str, Any] = {
+            "model": who.tts_model or DEFAULT_TTS_MODEL,
+            "input": body.text,
+            "response_format": "pcm",
+        }
+        if voice:
+            payload["voice"] = voice
+        try:
+            response = await state["http"].post(
+                f"{settings.openrouter_api_base}/audio/speech",
+                headers={"Authorization": f"Bearer {who.openrouter_api_key.get_secret_value()}"},
+                json=payload,
+                timeout=60.0,
+            )
+        except httpx.HTTPError as exc:
+            log.warning("tts for %s failed: %s", who.name, type(exc).__name__)
+            return JSONResponse({"error": "Could not reach OpenRouter."}, status_code=502)
+        if response.status_code != 200:
+            log.warning("tts for %s: HTTP %d", who.name, response.status_code)
+            return JSONResponse(
+                {"error": f"OpenRouter answered HTTP {response.status_code}.",
+                 "upstream_status": response.status_code},
+                status_code=502,
+            )
+        return Response(content=response.content,
+                        headers={"Content-Type": f"audio/pcm; rate={TTS_PCM_RATE}; channels=1"})
+
+    @app.post("/api/stt")
+    async def stt(request: Request, persona: str = Query(default="")) -> JSONResponse:
+        """WAV in -> text out (OpenRouter transcription). Feeds the Wyoming bridge."""
+        who = registry.get(persona)
+        if who is None:
+            return JSONResponse({"error": "Unknown persona."}, status_code=404)
+        audio = await request.body()
+        if not audio or len(audio) > STT_MAX_BYTES:
+            return JSONResponse({"error": "Expected a non-empty WAV body up to 25 MB."}, status_code=400)
+        try:
+            response = await state["http"].post(
+                f"{settings.openrouter_api_base}/audio/transcriptions",
+                headers={"Authorization": f"Bearer {who.openrouter_api_key.get_secret_value()}"},
+                data={"model": who.stt_model or DEFAULT_STT_MODEL},
+                files={"file": ("audio.wav", audio, "audio/wav")},
+                timeout=60.0,
+            )
+        except httpx.HTTPError as exc:
+            log.warning("stt for %s failed: %s", who.name, type(exc).__name__)
+            return JSONResponse({"error": "Could not reach OpenRouter."}, status_code=502)
+        if response.status_code != 200:
+            log.warning("stt for %s: HTTP %d", who.name, response.status_code)
+            return JSONResponse(
+                {"error": f"OpenRouter answered HTTP {response.status_code}.",
+                 "upstream_status": response.status_code},
+                status_code=502,
+            )
+        try:
+            text = str(response.json().get("text", ""))
+        except ValueError:
+            return JSONResponse({"error": "OpenRouter returned an unexpected transcript."}, status_code=502)
+        return JSONResponse({"text": text})
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:

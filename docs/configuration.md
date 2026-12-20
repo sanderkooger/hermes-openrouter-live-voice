@@ -49,6 +49,8 @@ hermes_profile: assistant
 | `delegate_tool_name` | string | no | `ask_hermes` | Name of the function declared to the voice model. If you change it, change it in `instructions` too. |
 | `delegate_timeout_s` | number | no | `300` | Read timeout for one delegate call (1–3600). Agent loops can be slow. |
 | `transcription_model` | string | no | unset | If set, sent as `audio.input.transcription.model` to request transcripts of the user's speech. Support and accepted values depend on the voice model; leave unset if unsure. |
+| `tts_model` | string | no | `qwen/qwen-audio-3.1-tts-flash` | Model used by `POST /api/tts` (turn-based TTS for the Wyoming bridge). Its voices are the Qwen v3.1 names (`Emily_v3.1`, …). |
+| `stt_model` | string | no | `openai/whisper-1` | Model used by `POST /api/stt` (turn-based STT for the Wyoming bridge). |
 | `turn_detection` | mapping | no | per-model default | Overrides `audio.input.turn_detection` (GA fields: `type: server_vad` or `semantic_vad`, plus `threshold`, `prefix_padding_ms`, `silence_duration_ms`, `create_response`, `interrupt_response`, `eagerness`). Qwen models default to a slower VAD (`silence_duration_ms: 1200`, `prefix_padding_ms: 500`) because the bare default ends turns mid-sentence. A `models` entry may carry its own `turn_detection` to override this. |
 
 ### Voice models (`models`)

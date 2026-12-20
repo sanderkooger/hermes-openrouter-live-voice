@@ -130,6 +130,10 @@ class PersonaFile(BaseModel):
     delegate_timeout_s: float = Field(default=300.0, gt=0, le=3600)
     # Optional: enables user-speech transcripts (`audio.input.transcription.model`).
     transcription_model: str | None = None
+    # Optional: TTS model for POST /api/tts (default qwen/qwen-audio-3.1-tts-flash).
+    tts_model: str | None = None
+    # Optional: STT model for POST /api/stt (default openai/whisper-1).
+    stt_model: str | None = None
     # Optional `audio.input.turn_detection` override for every model of this persona
     # (e.g. {type: server_vad, silence_duration_ms: 1200}); per-model entries may override.
     turn_detection: dict[str, Any] | None = None
@@ -149,6 +153,13 @@ class PersonaFile(BaseModel):
     @field_validator("voice_model")
     @classmethod
     def _check_model(cls, v: str | None) -> str | None:
+        if v is not None and not is_model_slug(v):
+            raise ValueError("must be an OpenRouter model slug like 'vendor/model'")
+        return v
+
+    @field_validator("tts_model", "stt_model")
+    @classmethod
+    def _check_audio_model(cls, v: str | None) -> str | None:
         if v is not None and not is_model_slug(v):
             raise ValueError("must be an OpenRouter model slug like 'vendor/model'")
         return v
@@ -233,6 +244,8 @@ class Persona:
     openrouter_api_key: SecretStr = field(repr=False)
     hermes_api_key: SecretStr = field(repr=False)
     models: tuple[ModelChoice, ...] = ()  # always >= 1 entry for a loaded persona
+    tts_model: str | None = None  # POST /api/tts; None -> DEFAULT_TTS_MODEL
+    stt_model: str | None = None  # POST /api/stt; None -> DEFAULT_STT_MODEL
 
     def __post_init__(self) -> None:
         if not self.models:  # personas built without an explicit list get the single default
@@ -395,6 +408,8 @@ def resolve_persona(spec: PersonaFile, env: Mapping[str, str]) -> Persona:
         delegate_tool_name=spec.delegate_tool_name,
         delegate_timeout_s=spec.delegate_timeout_s,
         transcription_model=spec.transcription_model,
+        tts_model=spec.tts_model,
+        stt_model=spec.stt_model,
         openrouter_api_key=SecretStr(or_key),
         hermes_api_key=SecretStr(hermes_key),
     )
@@ -500,6 +515,13 @@ class Settings:
         parts = urlsplit(self.realtime_url)
         scheme = "https" if parts.scheme == "wss" else "http"
         return f"{scheme}://{parts.netloc}/api/alpha/realtime/models"
+
+    @property
+    def openrouter_api_base(self) -> str:
+        """OpenRouter's v1 API base (audio speech/transcriptions), derived from ``realtime_url``."""
+        parts = urlsplit(self.realtime_url)
+        scheme = "https" if parts.scheme == "wss" else "http"
+        return f"{scheme}://{parts.netloc}/api/v1"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:

@@ -224,6 +224,24 @@ Things that affect your bill:
 - Each session places a **$0.50 spend hold**.
 - The Hermes profile's own model usage (the actual agent work) is billed wherever that profile's model is billed.
 
+## Home Assistant, turn based (Wyoming STT/TTS)
+
+Two HTTP helpers turn a persona into speech-to-text and text-to-speech for a
+Home Assistant Assist pipeline — same voice, same key, one service:
+
+- `POST /api/tts` — `{"persona": "assistant", "text": "..."}` (optional `voice`) → raw
+  24 kHz 16-bit mono PCM. Default model `qwen/qwen-audio-3.1-tts-flash` with the
+  persona's voice (`voice: Emily_v3.1` in the persona YAML); override with
+  `tts_model:`.
+- `POST /api/stt?persona=assistant` — a WAV body → `{"text": "..."}`. Default model
+  `openai/whisper-1`; override with `stt_model:`.
+
+`python -m sidecar.wyoming_bridge --persona assistant --port 10300` speaks the Wyoming
+protocol in front of those two endpoints (package `wyoming`, already a dependency).
+In Home Assistant add a **Wyoming** integration pointed at `<host>:10300`: it shows
+up as `stt.*` and `tts.*` entities you can select in an Assist pipeline. Run one
+bridge process per persona.
+
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
@@ -286,7 +304,8 @@ sidecar/realtime.py   OpenRouter realtime protocol (GA schema): event builders, 
 sidecar/delegate.py   Hermes api_server client (session continuity, cancellable, never raises)
 sidecar/pipeline.py   per-connection orchestration + barge-in logic
 sidecar/config.py     persona YAML + env resolution
-sidecar/main.py       FastAPI app: /, /ws, /api/personas, /api/realtime-models, /healthz
+sidecar/main.py       FastAPI app: /, /ws, /api/personas, /api/realtime-models, /api/tts, /api/stt, /healthz
+sidecar/wyoming_bridge.py  Wyoming STT/TTS bridge (Home Assistant Assist, turn based)
 client/               vanilla JS web client (AudioWorklet capture, scheduled playback)
 scripts/probe.py      standalone OpenRouter realtime smoke probe
 ```
