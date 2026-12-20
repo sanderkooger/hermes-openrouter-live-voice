@@ -2,7 +2,8 @@
  * Live Voice — Hermes desktop plugin for hermes-openrouter-live-voice.
  *
  * Embeds the sidecar's web client (an <iframe>) as a full page inside the
- * Hermes desktop app, with a sidebar row and a ⌘K command to open it.
+ * Hermes desktop app. Four ways to open it: a sidebar row, a ⌘K command, a
+ * mic button in the chat composer's tool lane, and a status-bar chip.
  *
  * Install: copy this folder to <hermes home>/desktop-plugins/hermes-live-voice/
  * (folder name == plugin id), then ⌘K → "Reload desktop plugins".
@@ -14,11 +15,16 @@
 
 import {
   Button,
+  cn,
+  Codicon,
+  COMPOSER_AREAS,
   host,
   Input,
   PALETTE_AREA,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
+  STATUSBAR_AREAS,
+  Tip,
   usePluginI18n
 } from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
@@ -32,6 +38,9 @@ const DEFAULT_URL = 'http://localhost:8787'
 const EN = {
   title: 'Live Voice',
   open: 'Open Live Voice',
+  composerButton: 'Live Voice',
+  chipLabel: 'Live Voice',
+  chipTip: 'Open Live Voice',
   urlLabel: 'Sidecar URL',
   save: 'Save',
   reload: 'Reload',
@@ -208,6 +217,53 @@ function LiveVoicePage({ os, storage }) {
   })
 }
 
+const openLiveVoice = () => host.navigate(ROUTE)
+
+/** Composer tool lane (beside Send). Wears exactly the classes of the app's own
+ *  ghost icon buttons in that lane (composer/control-classes.ts GHOST_ICON_BTN),
+ *  so Tailwind already ships them and the size follows the composer's own
+ *  `--composer-control-size`. Takes no props from the slot. */
+function LiveVoiceComposerButton() {
+  const t = usePluginI18n(ID)
+  const label = t('composerButton')
+
+  return jsx(Tip, {
+    label,
+    placement: 'control',
+    children: jsx(Button, {
+      'aria-label': label,
+      className: cn(
+        'size-(--composer-control-size) shrink-0 rounded-md',
+        'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+      ),
+      size: 'icon',
+      type: 'button',
+      variant: 'ghost',
+      onClick: openLiveVoice,
+      children: jsx(Codicon, { name: 'mic', size: '0.875rem' })
+    })
+  })
+}
+
+/** Status bar chip — the same shape as the app's own chips (e.g. Kanban count). */
+function LiveVoiceChip() {
+  const t = usePluginI18n(ID)
+
+  return jsx(Tip, {
+    label: t('chipTip'),
+    children: jsxs('button', {
+      'aria-label': t('chipTip'),
+      className: cn(
+        'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] transition-colors',
+        'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+      ),
+      type: 'button',
+      onClick: openLiveVoice,
+      children: [jsx(Codicon, { name: 'mic', size: '0.7rem' }), jsx('span', { children: t('chipLabel') })]
+    })
+  })
+}
+
 export default {
   id: ID, // must match the folder name
   name: 'Live Voice',
@@ -239,8 +295,23 @@ export default {
         id: `${ID}.open`,
         label: ctx.i18n.t('open'),
         keywords: ['voice', 'live', 'realtime', 'microphone', 'talk', 'openrouter'],
-        run: () => host.navigate(ROUTE)
+        run: openLiveVoice
       }
+    })
+
+    // d) Mic button in the chat composer's tool lane, beside Send.
+    ctx.register({
+      id: 'composer-button',
+      area: COMPOSER_AREAS.actions,
+      render: () => jsx(LiveVoiceComposerButton, {})
+    })
+
+    // e) Always-visible status bar chip.
+    ctx.register({
+      id: 'chip',
+      area: STATUSBAR_AREAS.right,
+      order: 130,
+      render: () => jsx(LiveVoiceChip, {})
     })
   }
 }

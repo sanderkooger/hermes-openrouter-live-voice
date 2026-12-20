@@ -1,7 +1,8 @@
 # Live Voice — Hermes desktop plugin
 
 Use the hermes-openrouter-live-voice web client **inside the Hermes desktop app**. The plugin adds a
-"Live Voice" page (sidebar row + ⌘K command) that embeds the sidecar's web page in the app window.
+"Live Voice" page that embeds the sidecar's web page in the app window, and four ways to open it: a mic
+button in the chat composer, a status-bar chip, a sidebar row and a ⌘K command.
 
 It is a single plain-JavaScript file — no build step, no backend. The sidecar itself still has to be running
 (see the [main README](../README.md#quickstart-about-15-minutes)); the plugin only shows its page.
@@ -26,8 +27,17 @@ It is a single plain-JavaScript file — no build step, no backend. The sidecar 
 2. **Load it in the app:** ⌘K → **Reload desktop plugins** (or Settings → Plugins → enable "Live Voice").
    The app also watches the folder, so it normally appears by itself within a few seconds.
 
-3. **Open "Live Voice"** from the sidebar (below Artifacts) or from the command palette
-   (⌘K → **Open Live Voice**).
+3. **Open "Live Voice"** — any of these works:
+
+   | Where | What to click |
+   | --- | --- |
+   | Chat composer | The **mic button** in the tool lane next to Send. |
+   | Status bar (bottom right) | The **Live Voice** chip — visible on every screen. |
+   | Sidebar | The **Live Voice** row, below Artifacts. |
+   | Command palette | ⌘K → **Open Live Voice**. |
+
+   While the mic button is present, the composer uses its two-row layout (the input on its own row, the
+   buttons below). That is how the app lays out the composer for any plugin button.
 
 4. **Set the sidecar URL** in the toolbar and press **Save**. The default is `http://localhost:8787`, which
    is right when the sidecar runs on the same machine as the app. Otherwise enter the address of your
