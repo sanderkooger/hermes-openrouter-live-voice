@@ -56,8 +56,10 @@ def test_relay_rewrites_session_and_routes_tool_calls(tmp_path: Path) -> None:
             assert "Kiosk Kitchen, area Kitchen." in session["instructions"]
             # persona voice wins over the client's
             assert session["audio"]["output"]["voice"] == "reese"
-            # client's turn detection is kept
+            # client's turn detection is kept, but auto-response is forced on
             assert session["audio"]["input"]["turn_detection"]["silence_duration_ms"] == 500
+            assert session["audio"]["input"]["turn_detection"]["create_response"] is True
+            assert session["audio"]["input"]["turn_detection"]["interrupt_response"] is True
             # tools replaced by ask_hermes only
             assert [t["name"] for t in session["tools"]] == ["ask_hermes"]
 
@@ -118,6 +120,36 @@ def test_relay_drops_unsupported_client_events(tmp_path: Path) -> None:
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
             assert not any(e["type"] == "conversation.item.delete" for e in up.sent)
+
+
+def test_relay_response_create_dropped_and_speak_converted(tmp_path: Path) -> None:
+    import time
+
+    upstreams: list[FakeUpstream] = []
+
+    async def factory(persona, settings, model):
+        upstreams.append(FakeUpstream())
+        return upstreams[-1]
+
+    with TestClient(make_app(tmp_path, factory)) as client:
+        with client.websocket_connect("/realtime?persona=assistant") as ws:
+            up = upstreams[0]
+            ws.send_json(SESSION_UPDATE)
+            ws.send_json({"type": "response.create", "event_id": "turn_1"})  # redundant: dropped
+            ws.send_json({"type": "response.create",
+                          "response": {"instructions": "Say exactly: hello from the start message."}})
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "conversation.item.create" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            types = [e["type"] for e in up.sent]
+            assert "response.create" in types  # from the speak conversion only
+            assert types.count("conversation.item.create") == 1
+            item = next(e for e in up.sent if e["type"] == "conversation.item.create")["item"]
+            assert item["role"] == "system"
+            assert "hello from the start message" in item["content"][0]["text"]
+            # the plain (event_id) response.create never reached upstream: only one response.create
+            assert types.count("response.create") == 1
 
 
 def test_relay_unknown_persona_reports_error(tmp_path: Path) -> None:

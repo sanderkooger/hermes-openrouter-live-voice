@@ -111,7 +111,34 @@ class RealtimeRelay:
             event = self._rewrite_session_update(event)
         elif etype == "response.cancel":
             await self._cancel_calls()
+        elif etype == "response.create":
+            # The pipeline auto-responds on speech (create_response is forced on),
+            # so a plain client response.create is redundant and Qwen refuses it
+            # with invalid_value. A response.create that carries per-response
+            # instructions (Kiosk Satellite's speak(), used by HA start_conversation
+            # start messages) becomes a system message plus a plain response.create.
+            response_cfg = event.get("response")
+            instructions = (response_cfg.get("instructions")
+                            if isinstance(response_cfg, dict) else None)
+            if isinstance(instructions, str) and instructions.strip():
+                await self._speak(instructions)
+            else:
+                log.debug("%s: dropping redundant client response.create", self._label)
+            return
         await self._up.send(event)
+
+    async def _speak(self, instructions: str) -> None:
+        """Client asked for one specific spoken answer (kiosk speak()/start message)."""
+        await self._up.send({
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "system",
+                     "content": [{"type": "input_text", "text": instructions}]},
+        })
+        try:
+            await asyncio.wait_for(self._idle.wait(), _RESPONSE_IDLE_WAIT_S)
+        except TimeoutError:
+            pass
+        await self._send_up(rt.build_response_create())
 
     def _rewrite_session_update(self, event: dict[str, Any]) -> dict[str, Any]:
         """Keep the persona's instructions/voice/tools; keep the client's other settings."""
@@ -127,6 +154,17 @@ class RealtimeRelay:
         # supported on this realtime endpoint") — clients that set one (Kiosk
         # Satellite does, for its overlay) must not break the session.
         audio_in.pop("transcription", None)
+        # Qwen (Alibaba Model Studio) never finishes a turn when the client sets
+        # OpenAI's userTurn mode (create_response: false): no speech_stopped, no
+        # response, and the client's own response.create is refused with
+        # invalid_value. Force the plain auto-respond VAD the web client uses.
+        turns = audio_in.get("turn_detection")
+        turns = dict(turns) if isinstance(turns, dict) else {"type": "server_vad"}
+        if turns.get("type") in (None, "server_vad", "semantic_vad"):
+            turns.setdefault("type", "server_vad")
+            turns["create_response"] = True
+            turns["interrupt_response"] = True
+        audio_in["turn_detection"] = turns
         audio["input"] = audio_in
         output = dict(audio.get("output") or {})
         if self._persona.voice:

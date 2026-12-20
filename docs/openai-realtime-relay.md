@@ -21,7 +21,22 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
      appended (Kiosk Satellite sends its kiosk name and area there);
    - **voice** = the persona's voice;
    - **tools** = `ask_hermes` only (any tool list the client sent is replaced);
-   - everything else (turn detection, transcription, speed, …) passes through.
+   - **turn detection** = kept, but `create_response` and `interrupt_response` are forced
+     to `true`: Qwen (Alibaba Model Studio, which OpenRouter fronts) never finishes a
+     turn when a client uses OpenAI's userTurn mode (`create_response: false`) — no
+     `speech_stopped`, no answer, and its own `response.create` is refused with
+     `invalid_value`;
+   - `audio.input.transcription` is removed: OpenRouter refuses it during the alpha
+     (Qwen still sends its own `conversation.item.input_audio_transcription.*` events);
+   - everything else (format, silence durations, speed, …) passes through.
+3. Client events the provider cannot take are absorbed: a plain `response.create`
+   (OpenAI userTurn flow, or a client's own turn cue) is dropped because the forced VAD
+   already answers on speech; a `response.create` with per-response `instructions`
+   (Kiosk Satellite's `speak()`, used for HA `start_conversation` start messages) is
+   converted into a system item plus a plain `response.create`;
+   `conversation.item.delete` / `.retrieve` are dropped (OpenRouter answers
+   `invalid_value`, param `conversation.item.delete` — Kiosk Satellite sends `.delete`
+   to drop a false-trigger speech item).
 3. Streams audio both ways untouched (`input_audio_buffer.append`, audio deltas).
 4. When the model calls `ask_hermes`, the relay answers it: it calls Hermes
    (`/p/<hermes_profile>/v1/chat/completions`) and returns the result as
