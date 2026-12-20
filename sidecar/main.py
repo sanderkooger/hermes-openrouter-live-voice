@@ -26,6 +26,7 @@ from .config import (
 from .delegate import HermesDelegate
 from .pipeline import Upstream, VoiceSession
 from .realtime import RealtimeConnection, UpstreamConnectError, quirks_for
+from .relay import RealtimeRelay
 
 log = logging.getLogger("hermes_live_voice")
 
@@ -408,6 +409,73 @@ def create_app(
             if upstream is not None:
                 await upstream.close()
             await browser.close()
+
+    @app.websocket("/realtime")
+    async def realtime_relay_endpoint(ws: WebSocket) -> None:
+        """OpenAI Realtime protocol relay for one persona.
+
+        For clients built on OpenAI's Realtime API (e.g. Kiosk Satellite's OpenAI
+        provider with a custom endpoint). The persona comes from ?persona= or, when
+        a client only knows a model field (?model=<something>), from that value.
+        """
+        await ws.accept()
+        name = (ws.query_params.get("persona") or ws.query_params.get("model")
+                or settings.default_persona or "").strip()
+        persona = registry.get(name)
+        if persona is None:
+            problem = registry.problem_for(name)
+            detail = (f"Persona '{name}' is unavailable: {problem.problem}" if problem
+                      else f"Unknown persona '{name}'.")
+            await ws.send_json({"type": "error", "error": {"message": detail}})
+            await ws.close(code=1008)
+            return
+        if state["sessions"] >= settings.max_sessions:
+            await ws.send_json({"type": "error",
+                                "error": {"message": f"Too many voice sessions (max {settings.max_sessions})."}})
+            await ws.close(code=1013)
+            return
+
+        state["sessions"] += 1
+        label = f"{persona.name}#relay{id(ws) & 0xFFFF:04x}"
+        t0 = time.monotonic()
+        upstream: Upstream | None = None
+        try:
+            choice = persona.default_model
+            try:
+                upstream = await upstream_factory(persona, settings, choice.slug)
+            except UpstreamConnectError as exc:
+                log.warning("%s: upstream connect failed: %s", label, exc)
+                await ws.send_json({"type": "error", "error": {"message": exc.user_message()}})
+                await ws.close(code=1011)
+                return
+            relay = RealtimeRelay(
+                ws=ws,
+                persona=persona,
+                upstream=upstream,
+                delegate=HermesDelegate(
+                    client=state["http"],
+                    api_base=settings.hermes_api_base,
+                    profile=persona.hermes_profile,
+                    api_key=persona.hermes_api_key.get_secret_value(),
+                    timeout_s=persona.delegate_timeout_s,
+                ),
+                label=label,
+            )
+            log.info("%s: realtime relay started (model=%s)", label, choice.slug)
+            reason = await relay.run()
+            upstream = None
+            log.info("%s: realtime relay ended (%s, %.0fs)", label, reason,
+                     time.monotonic() - t0)
+        except Exception:  # noqa: BLE001
+            log.exception("%s: realtime relay crashed", label)
+        finally:
+            state["sessions"] -= 1
+            if upstream is not None:
+                await upstream.close()
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     if settings.client_dir.is_dir():
         app.mount("/", StaticFiles(directory=settings.client_dir, html=True), name="client")

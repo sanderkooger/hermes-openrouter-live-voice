@@ -46,7 +46,9 @@ Browser (LAN web page)  ──WebSocket──►  hermes-openrouter-live-voice s
 - [Security](#security)
 - [Development](#development)
 - More: [architecture](docs/architecture.md) · [configuration](docs/configuration.md) ·
-  [deploying](docs/deploying.md) · [Hermes setup](docs/hermes-setup.md)
+  [deploying](docs/deploying.md) · [Hermes setup](docs/hermes-setup.md) ·
+  [Home Assistant voice](docs/home-assistant.md) ·
+  [OpenAI Realtime relay](docs/openai-realtime-relay.md)
 
 ## Prerequisites
 
@@ -242,6 +244,16 @@ In Home Assistant add a **Wyoming** integration pointed at `<host>:10310`: it sh
 up as `stt.*` and `tts.*` entities you can select in an Assist pipeline. Run one
 bridge process per persona.
 
+## Any OpenAI-Realtime app (Kiosk Satellite, …)
+
+The sidecar also speaks the **OpenAI Realtime API** shape on
+`WS /realtime?persona=<name>`: point any OpenAI-Realtime client at it — for example
+**Kiosk Satellite**'s OpenAI provider with a custom endpoint — and it drives the
+persona: same instructions, same voice, `ask_hermes` routed to your Hermes profile.
+The relay rewrites the client's session update (persona instructions plus the
+client's own, the persona's voice, `ask_hermes` as the only tool) and handles the
+tool calls itself. Full guide: [docs/openai-realtime-relay.md](docs/openai-realtime-relay.md).
+
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
@@ -306,6 +318,7 @@ sidecar/pipeline.py   per-connection orchestration + barge-in logic
 sidecar/config.py     persona YAML + env resolution
 sidecar/main.py       FastAPI app: /, /ws, /api/personas, /api/realtime-models, /api/tts, /api/stt, /healthz
 sidecar/wyoming_bridge.py  Wyoming STT/TTS bridge (Home Assistant Assist, turn based)
+sidecar/relay.py      OpenAI Realtime protocol relay (WS /realtime, for kiosk-style clients)
 client/               vanilla JS web client (AudioWorklet capture, scheduled playback)
 scripts/probe.py      standalone OpenRouter realtime smoke probe
 ```

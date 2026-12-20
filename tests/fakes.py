@@ -24,17 +24,29 @@ class FakeUpstream:
         self.sent: list[dict[str, Any]] = []
         self.closed = False
         self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        try:
+            # Tests drive this from the main thread while the app loop runs in a
+            # worker thread (TestClient), so wake the loop thread-safely.
+            self._loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
 
     async def send(self, event: dict[str, Any]) -> None:
         if self.closed:
             raise ConnectionError("closed")
         self.sent.append(event)
 
+    def _put(self, item: dict[str, Any] | None) -> None:
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+        else:
+            self._queue.put_nowait(item)
+
     def feed(self, event: dict[str, Any]) -> None:
-        self._queue.put_nowait(event)
+        self._put(event)
 
     def end(self) -> None:
-        self._queue.put_nowait(None)
+        self._put(None)
 
     def __aiter__(self):
         return self
