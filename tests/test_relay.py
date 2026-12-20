@@ -98,6 +98,28 @@ def test_relay_rewrites_session_and_routes_tool_calls(tmp_path: Path) -> None:
         assert up.closed
 
 
+def test_relay_drops_unsupported_client_events(tmp_path: Path) -> None:
+    import time
+
+    upstreams: list[FakeUpstream] = []
+
+    async def factory(persona, settings, model):
+        upstreams.append(FakeUpstream())
+        return upstreams[-1]
+
+    with TestClient(make_app(tmp_path, factory)) as client:
+        with client.websocket_connect("/realtime?persona=assistant") as ws:
+            up = upstreams[0]
+            ws.send_json(SESSION_UPDATE)
+            ws.send_json({"type": "conversation.item.delete", "item_id": "item_1"})
+            ws.send_json({"type": "input_audio_buffer.append", "audio": B64})
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "input_audio_buffer.append" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert not any(e["type"] == "conversation.item.delete" for e in up.sent)
+
+
 def test_relay_unknown_persona_reports_error(tmp_path: Path) -> None:
     with TestClient(make_app(tmp_path)) as client:
         with client.websocket_connect("/realtime?persona=nobody") as ws:

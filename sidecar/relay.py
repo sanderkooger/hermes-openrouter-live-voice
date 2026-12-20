@@ -34,6 +34,12 @@ log = logging.getLogger("hermes_live_voice.relay")
 
 _RESPONSE_IDLE_WAIT_S = 10.0
 
+# Client events OpenRouter's realtime endpoint rejects (probed: conversation.item.delete
+# answers invalid_request_error code=invalid_value param=conversation.item.delete).
+# Kiosk Satellite sends .delete to drop a speech item it could not use, so the relay
+# swallows it instead of letting the provider error surface as a warning.
+_UNSUPPORTED_CLIENT_EVENTS = frozenset({"conversation.item.delete", "conversation.item.retrieve"})
+
 
 @dataclass
 class _PendingCall:
@@ -98,6 +104,9 @@ class RealtimeRelay:
         etype = event.get("type")
         if etype != "input_audio_buffer.append":
             self._last_client_type = str(etype)
+        if etype in _UNSUPPORTED_CLIENT_EVENTS:
+            log.debug("%s: dropping unsupported client event %s", self._label, etype)
+            return
         if etype == "session.update":
             event = self._rewrite_session_update(event)
         elif etype == "response.cancel":
