@@ -50,7 +50,10 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
      `speak()`, used for HA `start_conversation` start messages) is converted into a
      system item plus a plain `response.create`, sent once no response is running;
    - a plain `response.create` (Kiosk Satellite's turn cue after `speech_stopped`) is
-     dropped while a response is running. Right after `speech_stopped`, or right after
+     dropped while a response is running, and dropped when the turn it cues was
+     already answered (the kiosk re-asks after `response.done` when it saw
+     `response.created` before its `speech_stopped` — that cue would answer the same
+     utterance twice). After the client cancels an answer its re-ask goes out. Right after `speech_stopped`, or right after
      a `response.create` of the relay's own, it is held back until the expected
      `response.created` arrives (then dropped: the turn is answered) or 3 s pass
      without one (then forwarded). Otherwise it is forwarded. Qwen refuses a second
@@ -79,11 +82,12 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
    `function_call_output` plus a `response.create`. Those tool-call events are
    swallowed — the client never sees the tool, so it must not define an `ask_hermes`
    tool itself.
-   `end_conversation` (the kiosk's local tool, which the relay's tool list would
-   otherwise drop) is offered by the relay: when the model calls it the relay replies
-   `{"success": true}`, lets the model say its goodbye in one more response, then
-   closes the socket — Kiosk Satellite ends the conversation when it closes. Saying
-   "goodbye" or "stop listening" therefore ends the conversation.
+   `end_conversation` (Kiosk Satellite's local tool, which the relay's tool list
+   would otherwise drop) is offered by the relay, and when the model calls it the
+   relay forwards the call to the client untouched: the kiosk's own toolbox runs it
+   and the kiosk ends the conversation itself (a clean end — closing the socket made
+   it show a "connection closed" error). Saying "goodbye" or "stop listening" ends
+   the conversation.
 6. While Hermes works, the client is kept inside a response. Kiosk Satellite ends a
    conversation after a few quiet seconds (its *idle seconds*, 10 by default) unless a
    response is open, and it cannot see the relay's tool call. So after the

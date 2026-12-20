@@ -175,8 +175,9 @@ def test_relay_response_create_dropped_and_speak_converted(tmp_path: Path) -> No
             assert "hello from the start message" in item["content"][0]["text"]
 
 
-def test_relay_forwards_response_create_when_idle(tmp_path: Path) -> None:
-    """Kiosk's userTurn re-ask: after it cancelled a response, a new response.create is allowed."""
+def test_response_create_after_answered_turn_is_dropped(tmp_path: Path) -> None:
+    """The kiosk's turn cue after the VAD already answered the same utterance must
+    not answer it twice; after the client cancels an answer, its re-ask goes out."""
     import time
 
     upstreams: list[FakeUpstream] = []
@@ -189,19 +190,31 @@ def test_relay_forwards_response_create_when_idle(tmp_path: Path) -> None:
         with client.websocket_connect("/realtime?persona=assistant") as ws:
             up = upstreams[0]
             ws.send_json(SESSION_UPDATE)
-            ws.send_json({"type": "response.create", "event_id": "turn_2"})  # idle -> forwarded
+            # a user turn ends; the forced VAD answers it at once
+            up.feed({"type": "input_audio_buffer.speech_stopped", "item_id": "i1"})
+            up.feed({"type": "response.created", "response": {"id": "r1"}})
+            up.feed({"type": "response.done", "response": {"id": "r1", "status": "completed"}})
+            # the kiosk re-asks on response.done (its turnWaiting path) -> dropped
+            ws.send_json({"type": "response.create", "event_id": "turn_1"})
+            # response.cancel while idle is dropped (provider would refuse it)
+            ws.send_json({"type": "response.cancel"})
+            # a fresh turn where the client cancels the auto-started answer
+            # (barge-in: speech after the response began), then re-asks: that cue
+            # is the answer and must go out
+            up.feed({"type": "input_audio_buffer.speech_started"})
+            up.feed({"type": "input_audio_buffer.speech_stopped", "item_id": "i2"})
+            up.feed({"type": "response.created", "response": {"id": "r2"}})
+            up.feed({"type": "input_audio_buffer.speech_started"})
+            time.sleep(0.05)  # let the relay process the barge-in before the cancel
+            ws.send_json({"type": "response.cancel"})
+            up.feed({"type": "response.done", "response": {"id": "r2", "status": "cancelled"}})
+            ws.send_json({"type": "response.create", "event_id": "turn_2"})
             deadline = time.monotonic() + 2
             while not any(e["type"] == "response.create" for e in up.sent):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
-            # response.cancel while idle is dropped (provider would refuse it)
-            ws.send_json({"type": "response.cancel"})
-            ws.send_json({"type": "input_audio_buffer.append", "audio": B64})
-            deadline = time.monotonic() + 2
-            while not any(e["type"] == "input_audio_buffer.append" for e in up.sent):
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
-            assert not any(e["type"] == "response.cancel" for e in up.sent)
+            creates = [e for e in up.sent if e["type"] == "response.create"]
+            assert creates == [{"type": "response.create", "event_id": "turn_2"}]
 
 
 def test_relay_unknown_persona_reports_error(tmp_path: Path) -> None:
@@ -626,8 +639,9 @@ def test_noise_gate_silences_the_room_floor(tmp_path: Path) -> None:
             assert appends[-2] == zeros  # the room's floor goes as silence
 
 
-def test_end_conversation_tool_says_goodbye_and_closes(tmp_path: Path) -> None:
-    """Saying goodbye / 'stop listening' -> end_conversation tool -> socket closes."""
+def test_end_conversation_goes_to_the_clients_own_tool(tmp_path: Path) -> None:
+    """end_conversation is the kiosk's local tool: the relay forwards the call so its
+    own toolbox runs it and the kiosk ends the conversation cleanly."""
     import time
 
     upstreams: list[FakeUpstream] = []
@@ -644,30 +658,17 @@ def test_end_conversation_tool_says_goodbye_and_closes(tmp_path: Path) -> None:
             while not any(e["type"] == "session.update" for e in up.sent):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
-            up.feed({"type": "response.function_call_arguments.done", "call_id": "end1",
-                     "name": "end_conversation", "arguments": "{}"})
+            call = {"type": "response.function_call_arguments.done", "call_id": "end1",
+                    "name": "end_conversation", "arguments": "{}"}
+            up.feed(call)
+            assert ws.receive_json() == call  # forwarded untouched, the kiosk runs it
+            # the relay does not answer the call itself
+            assert not any(e["type"] == "conversation.item.create" for e in up.sent)
+            # the client's own tool output is passed through
+            ws.send_json({"type": "conversation.item.create", "item": {
+                "type": "function_call_output", "call_id": "end1",
+                "output": '{"success": true}'}})
             deadline = time.monotonic() + 2
-            while not any(e["type"] == "conversation.item.create"
-                          and e["item"].get("call_id") == "end1" for e in up.sent):
+            while not any(e["type"] == "conversation.item.create" for e in up.sent):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
-            out = next(e for e in up.sent if e["type"] == "conversation.item.create"
-                       and e["item"].get("call_id") == "end1")
-            assert "success" in out["item"]["output"]
-            # the calling response finishes -> relay asks for the goodbye response
-            up.feed({"type": "response.done", "response": {"id": "r0", "status": "completed"}})
-            assert ws.receive_json()["type"] == "response.done"
-            deadline = time.monotonic() + 2
-            while not any(e["type"] == "response.create" for e in up.sent):
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
-            up.feed({"type": "response.created", "response": {"id": "r1"}})
-            assert ws.receive_json()["type"] == "response.created"
-            up.feed({"type": "response.done", "response": {"id": "r1", "status": "completed"}})
-            assert ws.receive_json()["type"] == "response.done"
-            with pytest.raises(WebSocketDisconnect):
-                ws.receive_json()
-            deadline = time.monotonic() + 2
-            while not up.closed and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert up.closed
