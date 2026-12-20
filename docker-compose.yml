@@ -9,6 +9,9 @@ services:
       # LAN-reachable by default. Use "127.0.0.1:8787:8787" when a reverse proxy
       # on this host terminates TLS (recommended, see docs/deploying.md).
       - "8787:8787"
+      # Wyoming STT/TTS bridge for Home Assistant Assist pipelines (turn based).
+      # Comment out if you do not use Home Assistant. See docs/home-assistant.md.
+      - "10310:10310"
     extra_hosts:
       # Lets the container reach a Hermes gateway running on the Docker host.
       - "host.docker.internal:host-gateway"
@@ -21,6 +24,27 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional: Home Assistant turn-based voice via the Wyoming protocol.
+  # Speaks Wyoming in front of the sidecar's /api/tts and /api/stt helpers.
+  # One service per persona (copy this block and change --persona / --port).
+  # See docs/home-assistant.md.
+  hermes-openrouter-live-voice-wyoming:
+    build: .
+    image: hermes-openrouter-live-voice:local
+    container_name: hermes-openrouter-live-voice-wyoming
+    restart: unless-stopped
+    network_mode: "service:hermes-openrouter-live-voice"
+    depends_on:
+      - hermes-openrouter-live-voice
+    command: ["python", "-m", "sidecar.wyoming_bridge", "--persona", "assistant",
+              "--port", "10310", "--sidecar-url", "http://127.0.0.1:8787"]
+    volumes:
+      - ./personas:/app/personas:ro
     read_only: true
     cap_drop: [ALL]
     security_opt:
