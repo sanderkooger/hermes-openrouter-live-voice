@@ -521,3 +521,66 @@ async def test_partial_session_update_keeps_the_first_ones_instructions(tmp_path
         assert partial == {"type": "realtime", "audio": {"input": {"turn_detection": {
             "type": "server_vad", "silence_duration_ms": 500,
             "create_response": True, "interrupt_response": False}}}}
+
+
+QWEN_PERSONA = """\
+name: assistant
+voice_model: qwen/qwen-audio-3.1-realtime-flash
+voice: Emily_v3.1
+instructions: You are the voice.
+hermes_profile: assistant
+"""
+
+
+def test_qwen_model_raises_short_turn_detection_values(tmp_path: Path) -> None:
+    """The kiosk's 500 ms silence window cut Qwen off mid-sentence: the quirks floor applies."""
+    (tmp_path / "assistant.yaml").write_text(QWEN_PERSONA, encoding="utf-8")
+    persona = load_personas(tmp_path, ENV).get("assistant")
+    assert persona is not None
+
+    def rewrite(model: str, update: dict[str, Any]) -> dict[str, Any]:
+        relay = RealtimeRelay(ws=FakeClient(), persona=persona, upstream=FakeUpstream(),
+                              delegate=FakeDelegate(), label="t", model=model)
+        return relay._rewrite_session_update(update)["session"]["audio"]["input"]["turn_detection"]
+
+    td = rewrite("qwen/qwen-audio-3.1-realtime-flash", SESSION_UPDATE)
+    assert td["silence_duration_ms"] == 1200  # raised from the client's 500
+    assert td["prefix_padding_ms"] == 500    # added from the quirk floor
+    assert td["create_response"] is True and td["interrupt_response"] is False
+
+    # a client value above the floor is kept
+    higher = {"type": "session.update", "session": {"audio": {"input": {
+        "turn_detection": {"type": "server_vad", "silence_duration_ms": 2000}}}}}
+    assert rewrite("qwen/qwen-audio-3.1-realtime-flash", higher)["silence_duration_ms"] == 2000
+
+    # models without a quirk keep the client's value
+    assert rewrite("fish-audio/realtime-1-mini", SESSION_UPDATE)["silence_duration_ms"] == 500
+
+
+def test_relay_logs_what_it_heard_and_said(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging as _logging
+    import time
+
+    upstreams: list[FakeUpstream] = []
+
+    async def factory(persona, settings, model):
+        upstreams.append(FakeUpstream())
+        return upstreams[-1]
+
+    with caplog.at_level(_logging.INFO, logger="hermes_live_voice"):
+        with TestClient(make_app(tmp_path, factory)) as client:
+            with client.websocket_connect("/realtime?persona=assistant") as ws:
+                up = upstreams[0]
+                ws.send_json(SESSION_UPDATE)
+                deadline = time.monotonic() + 2
+                while not any(e["type"] == "session.update" for e in up.sent):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                up.feed({"type": "conversation.item.input_audio_transcription.completed",
+                         "item_id": "i1", "transcript": "what is the time in tokyo"})
+                assert ws.receive_json()["type"] == "conversation.item.input_audio_transcription.completed"
+                up.feed({"type": "response.output_audio_transcript.done",
+                         "transcript": "It is nine."})
+                assert ws.receive_json()["type"] == "response.output_audio_transcript.done"
+    assert "heard: what is the time in tokyo" in caplog.text
+    assert "said: It is nine." in caplog.text

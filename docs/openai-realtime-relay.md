@@ -28,7 +28,10 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
      `response.create` is refused with `invalid_value`. `interrupt_response: false`
      keeps Qwen from interrupting itself on echo while Kiosk Satellite keeps the
      microphone open during playback — the kiosk's own barge-in still arrives as a
-     `response.cancel`. A client that turns detection off (`turn_detection: null`)
+     `response.cancel`. For Qwen the quirks' slow VAD floor is enforced too
+     (`silence_duration_ms` ≥ 1200, `prefix_padding_ms` ≥ 500): at the kiosk's
+     500 ms window Qwen cut every sentence mid-thought (a client value above the
+     floor is kept). A client that turns detection off (`turn_detection: null`)
      gets the same server VAD;
    - `audio.input.transcription` is removed: OpenRouter refuses it during the alpha
      (Qwen still sends its own `conversation.item.input_audio_transcription.*` events);
@@ -59,6 +62,9 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
      `input_audio_buffer.speech_stopped` are swallowed because they only come from
      those races and the relay already acted on the intent.
 4. Streams audio both ways untouched (`input_audio_buffer.append`, audio deltas).
+   The relay logs what the model heard and said (`heard: …` on the user
+   transcription completed event, `said: …` on the answer transcript done event) so
+   the sidecar log shows each turn's text.
 5. When the model calls `ask_hermes`, the relay answers it: it calls Hermes
    (`/p/<hermes_profile>/v1/chat/completions`) and returns the result as
    `function_call_output` plus a `response.create`. Those tool-call events are

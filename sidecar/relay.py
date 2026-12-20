@@ -78,12 +78,13 @@ class RealtimeRelay:
     """Bridges one OpenAI-Realtime client to one persona's OpenRouter session."""
 
     def __init__(self, *, ws: WebSocket, persona: Persona, upstream: Any, delegate: Delegate,
-                 label: str) -> None:
+                 label: str, model: str | None = None) -> None:
         self._ws = ws
         self._persona = persona
         self._up = upstream
         self._delegate = delegate
         self._label = label
+        self._model = model or ""
         self._tool_name = persona.delegate_tool_name
         self._calls: dict[str, _PendingCall] = {}
         self._call_names: dict[str, str] = {}
@@ -321,6 +322,16 @@ class RealtimeRelay:
                 # create_response: true with interrupt_response: false.
                 turns["create_response"] = True
                 turns["interrupt_response"] = False
+                # Qwen's VAD ends the turn far too eagerly at the kiosk's 500 ms
+                # silence window and cuts sentences mid-thought (same finding as
+                # the browser pipeline). The model quirks carry the slow floor;
+                # a client value above it is kept.
+                quirk = rt.quirks_for(self._model).turn_detection or {}
+                for key in ("silence_duration_ms", "prefix_padding_ms"):
+                    want = quirk.get(key)
+                    if isinstance(want, int):
+                        have = turns.get(key)
+                        turns[key] = want if not isinstance(have, (int, float)) else max(int(have), want)
             self._auto_response = forced
             audio_in["turn_detection"] = turns
         if first or audio_in:
@@ -361,6 +372,17 @@ class RealtimeRelay:
 
     async def _from_upstream(self, event: dict[str, Any]) -> None:
         """Nothing in here may wait for upstream state: this is what reads it."""
+        etype = event.get("type")
+        if etype in ("conversation.item.input_audio_transcription.completed",
+                     "conversation.item.input_audio_transcription.done"):
+            # Qwen transcribes the caller itself: this is what the model heard.
+            text = str(event.get("transcript") or "").strip()
+            if text:
+                log.info("%s: heard: %s", self._label, text[:500])
+        elif etype in ("response.output_audio_transcript.done", "response.audio_transcript.done"):
+            text = str(event.get("transcript") or "").strip()
+            if text:
+                log.info("%s: said: %s", self._label, text[:500])
         parsed = rt.parse_server_event(event)
         if isinstance(parsed, rt.ResponseCreated):
             now = time.monotonic()

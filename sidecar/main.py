@@ -473,6 +473,7 @@ def create_app(
                     timeout_s=persona.delegate_timeout_s,
                 ),
                 label=label,
+                model=choice.slug,
             )
             log.info("%s: realtime relay started (model=%s)", label, choice.slug)
             reason = await relay.run()
