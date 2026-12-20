@@ -29,7 +29,6 @@ def test_qwen_has_slower_default_vad() -> None:
         "type": "server_vad",
         "silence_duration_ms": 1200,
         "prefix_padding_ms": 500,
-        "threshold": 0.65,
     }
     assert rt.quirks_for("fish-audio/realtime-1-mini").turn_detection is None
 

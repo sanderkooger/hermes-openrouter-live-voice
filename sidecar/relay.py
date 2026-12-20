@@ -398,6 +398,8 @@ class RealtimeRelay:
             session["tools"] = [rt.build_delegate_tool(self._tool_name)]
             session["tool_choice"] = "auto"
         session.setdefault("type", "realtime")
+        turns_logged = (session.get("audio") or {}).get("input", {}).get("turn_detection")
+        log.info("%s: session.update turn_detection=%s", self._label, turns_logged)
         return {"type": "session.update", "session": session}
 
     async def _cancel_calls(self) -> None:

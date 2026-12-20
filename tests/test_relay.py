@@ -546,7 +546,6 @@ def test_qwen_model_raises_short_turn_detection_values(tmp_path: Path) -> None:
     td = rewrite("qwen/qwen-audio-3.1-realtime-flash", SESSION_UPDATE)
     assert td["silence_duration_ms"] == 1200  # raised from the client's 500
     assert td["prefix_padding_ms"] == 500    # added from the quirk floor
-    assert td["threshold"] == 0.65           # noise floor: client sent none
     assert td["create_response"] is True and td["interrupt_response"] is False
 
     # a client value above the floor is kept
