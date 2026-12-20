@@ -83,6 +83,19 @@ _GATE_MIN_CHUNKS = 15    # enough history to know the room before gating
 _GATE_ABS_MIN = 25.0     # rms below this: the room is silent, gate nothing
 _NOISE_GATE = os.environ.get("NOISE_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
 
+# The kiosk's own local tool ("Call it when the user says goodbye, thanks you and is
+# done, or asks you to stop listening. Say a short goodbye in the same response.").
+# The relay's tool list replaces the client's, so it offers this one itself and ends
+# the websocket after the goodbye: Kiosk Satellite ends the conversation on close.
+_END_CONVERSATION_TOOL = {
+    "type": "function",
+    "name": "end_conversation",
+    "description": ("End the voice conversation. Call it when the user says goodbye, "
+                    "thanks you and is done, or asks you to stop listening. "
+                    "Say a short goodbye in the same response."),
+    "parameters": {"type": "object", "properties": {}},
+}
+
 
 @dataclass
 class _PendingCall:
@@ -132,18 +145,27 @@ class RealtimeRelay:
         self._hold_open = False
         self._holds = 0
         self._levels: deque[float] = deque(maxlen=_GATE_WINDOW)
+        # Set when the relay itself ends the conversation (end_conversation): the
+        # client's receive() may stay blocked after the server closes the socket.
+        self._ended = asyncio.Event()
 
     async def run(self) -> str:
         """Bridge until either side closes. Always closes the upstream socket."""
         up_task = asyncio.create_task(self._pump_upstream(), name=f"{self._label}-up")
         down_task = asyncio.create_task(self._pump_client(), name=f"{self._label}-down")
+        ended_task = asyncio.create_task(self._ended.wait(), name=f"{self._label}-ended")
         try:
-            done, _ = await asyncio.wait({up_task, down_task}, return_when=asyncio.FIRST_COMPLETED)
-            return "upstream_closed" if up_task in done else "client_closed"
+            done, _ = await asyncio.wait(
+                {up_task, down_task, ended_task}, return_when=asyncio.FIRST_COMPLETED)
+            if up_task in done:
+                return "upstream_closed"
+            if down_task in done:
+                return "client_closed"
+            return "ended"
         finally:
             # Close upstream FIRST: this is what stops billing.
             await self._up.close()
-            tasks = [up_task, down_task, *self._jobs]
+            tasks = [up_task, down_task, ended_task, *self._jobs]
             for task in tasks:
                 if not task.done():
                     task.cancel()
@@ -395,7 +417,7 @@ class RealtimeRelay:
         if "voice" in session and self._persona.voice:  # older flat session shape
             session["voice"] = self._persona.voice
         if first or "tools" in session:
-            session["tools"] = [rt.build_delegate_tool(self._tool_name)]
+            session["tools"] = [rt.build_delegate_tool(self._tool_name), _END_CONVERSATION_TOOL]
             session["tool_choice"] = "auto"
         session.setdefault("type", "realtime")
         turns_logged = (session.get("audio") or {}).get("input", {}).get("turn_detection")
@@ -490,6 +512,9 @@ class RealtimeRelay:
             return  # arguments.done and output_item.done both report the same call
         self._seen_calls.add(call.call_id)
         name = call.name or self._call_names.pop(call.call_id, None) or self._tool_name
+        if name == _END_CONVERSATION_TOOL["name"]:
+            await self._on_end_requested(call.call_id)
+            return
         if name != self._tool_name:
             log.warning("%s: model called unknown tool %r", self._label, name)
             await self._send_up(rt.build_function_call_output(call.call_id, f"Unknown tool {name!r}."))
@@ -502,6 +527,28 @@ class RealtimeRelay:
         self._calls[call.call_id] = _PendingCall(task)
         if self._idle.is_set():
             await self._open_hold()  # the response.done came before the call
+
+    async def _on_end_requested(self, call_id: str) -> None:
+        """The user said goodbye or asked her to stop listening.
+
+        The relay answers the tool itself, lets the model say its goodbye in one
+        more response, then closes the socket; Kiosk Satellite ends the
+        conversation when the socket closes.
+        """
+        await self._send_up(rt.build_function_call_output(call_id, '{"success": true}'))
+        self._spawn(self._say_goodbye(), "end-conversation")
+
+    async def _say_goodbye(self) -> None:
+        try:
+            await self._wait_until(lambda: not self._busy(), _TOOL_IDLE_WAIT_S)
+            seen = self._created
+            await self._request_response()
+            await self._wait_until(lambda: self._created != seen, _CREATE_ACK_WAIT_S)
+            await self._wait_until(lambda: self._idle.is_set(), _TOOL_IDLE_WAIT_S)
+        finally:
+            log.info("%s: ending the conversation (end_conversation)", self._label)
+            await self._ws.close()
+            self._ended.set()
 
     async def _run_delegate(self, call_id: str, task_text: str) -> None:
         try:

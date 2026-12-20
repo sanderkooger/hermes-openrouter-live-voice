@@ -70,7 +70,7 @@ def test_relay_rewrites_session_and_routes_tool_calls(tmp_path: Path) -> None:
             assert session["audio"]["input"]["turn_detection"]["create_response"] is True
             assert session["audio"]["input"]["turn_detection"]["interrupt_response"] is False
             # tools replaced by ask_hermes only
-            assert [t["name"] for t in session["tools"]] == ["ask_hermes"]
+            assert [t["name"] for t in session["tools"]] == ["ask_hermes", "end_conversation"]
 
             # session.updated passes through to the client
             up.feed({"type": "session.updated", "session": {}})
@@ -394,10 +394,10 @@ async def test_speak_does_not_stall_the_client_pump(tmp_path: Path) -> None:
 async def test_unknown_tool_does_not_stall_the_upstream_pump(tmp_path: Path) -> None:
     async with relaying(tmp_path) as (up, client, _):
         up.feed(CREATED)
-        up.feed(tool_call(name="end_conversation"))
+        up.feed(tool_call(name="ha_mcp"))
         up.feed({"type": "response.output_audio.delta", "delta": B64})
         await settle()
-        assert outputs(up) == ["Unknown tool 'end_conversation'."]
+        assert outputs(up) == ["Unknown tool 'ha_mcp'."]
         assert client.types()[-1] == "response.output_audio.delta"  # not stuck behind the call
         assert "response.create" not in up.types()  # the calling response is still open
         up.feed(DONE)
@@ -624,3 +624,50 @@ def test_noise_gate_silences_the_room_floor(tmp_path: Path) -> None:
             zeros = base64.b64encode(b"\x00" * 4800).decode()
             assert appends[-1] == loud   # speech passes untouched
             assert appends[-2] == zeros  # the room's floor goes as silence
+
+
+def test_end_conversation_tool_says_goodbye_and_closes(tmp_path: Path) -> None:
+    """Saying goodbye / 'stop listening' -> end_conversation tool -> socket closes."""
+    import time
+
+    upstreams: list[FakeUpstream] = []
+
+    async def factory(persona, settings, model):
+        upstreams.append(FakeUpstream())
+        return upstreams[-1]
+
+    with TestClient(make_app(tmp_path, factory)) as client:
+        with client.websocket_connect("/realtime?persona=assistant") as ws:
+            up = upstreams[0]
+            ws.send_json(SESSION_UPDATE)
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "session.update" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            up.feed({"type": "response.function_call_arguments.done", "call_id": "end1",
+                     "name": "end_conversation", "arguments": "{}"})
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "conversation.item.create"
+                          and e["item"].get("call_id") == "end1" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            out = next(e for e in up.sent if e["type"] == "conversation.item.create"
+                       and e["item"].get("call_id") == "end1")
+            assert "success" in out["item"]["output"]
+            # the calling response finishes -> relay asks for the goodbye response
+            up.feed({"type": "response.done", "response": {"id": "r0", "status": "completed"}})
+            assert ws.receive_json()["type"] == "response.done"
+            deadline = time.monotonic() + 2
+            while not any(e["type"] == "response.create" for e in up.sent):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            up.feed({"type": "response.created", "response": {"id": "r1"}})
+            assert ws.receive_json()["type"] == "response.created"
+            up.feed({"type": "response.done", "response": {"id": "r1", "status": "completed"}})
+            assert ws.receive_json()["type"] == "response.done"
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_json()
+            deadline = time.monotonic() + 2
+            while not up.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert up.closed
