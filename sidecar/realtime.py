@@ -62,6 +62,9 @@ _QWEN_TURN_DETECTION = {
     "type": "server_vad",
     "silence_duration_ms": 1200,
     "prefix_padding_ms": 500,
+    # The bare default (0.5) lets background noise and the kiosk's own speaker
+    # echo end a turn; a stricter floor keeps those out.
+    "threshold": 0.65,
 }
 _QWEN = ModelQuirks(turn_detection=_QWEN_TURN_DETECTION)
 _DEFAULT = ModelQuirks()

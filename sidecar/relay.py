@@ -327,11 +327,12 @@ class RealtimeRelay:
                 # the browser pipeline). The model quirks carry the slow floor;
                 # a client value above it is kept.
                 quirk = rt.quirks_for(self._model).turn_detection or {}
-                for key in ("silence_duration_ms", "prefix_padding_ms"):
+                for key in ("silence_duration_ms", "prefix_padding_ms", "threshold"):
                     want = quirk.get(key)
-                    if isinstance(want, int):
+                    if isinstance(want, (int, float)) and not isinstance(want, bool):
                         have = turns.get(key)
-                        turns[key] = want if not isinstance(have, (int, float)) else max(int(have), want)
+                        turns[key] = (want if not isinstance(have, (int, float))
+                                      else max(have, want))
             self._auto_response = forced
             audio_in["turn_detection"] = turns
         if first or audio_in:

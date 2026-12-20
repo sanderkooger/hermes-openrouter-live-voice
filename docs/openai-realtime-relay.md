@@ -29,9 +29,10 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
      keeps Qwen from interrupting itself on echo while Kiosk Satellite keeps the
      microphone open during playback — the kiosk's own barge-in still arrives as a
      `response.cancel`. For Qwen the quirks' slow VAD floor is enforced too
-     (`silence_duration_ms` ≥ 1200, `prefix_padding_ms` ≥ 500): at the kiosk's
-     500 ms window Qwen cut every sentence mid-thought (a client value above the
-     floor is kept). A client that turns detection off (`turn_detection: null`)
+     (`silence_duration_ms` ≥ 1200, `prefix_padding_ms` ≥ 500, `threshold` ≥ 0.65):
+     at the kiosk's 500 ms window Qwen cut every sentence mid-thought, and at the
+     default 0.5 threshold it counted background noise as speech (a client value
+     above the floor is kept). A client that turns detection off (`turn_detection: null`)
      gets the same server VAD;
    - `audio.input.transcription` is removed: OpenRouter refuses it during the alpha
      (Qwen still sends its own `conversation.item.input_audio_transcription.*` events);
