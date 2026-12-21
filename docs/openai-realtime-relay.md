@@ -67,7 +67,12 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
      VAD's answer to a new turn starting, with no speech since, is dropped: it was
      meant for the answer before and would silence the new one;
    - `conversation.item.delete` / `.retrieve` are dropped (OpenRouter answers
-     `invalid_value`, param `conversation.item.delete`);
+     `invalid_value`, param `conversation.item.delete`). `.delete` is also how
+     Kiosk Satellite drops speech it judged not the user (its own echo while **Talk
+     over answers** is on): Qwen ignores the delete and answers the echo anyway, so
+     the relay cancels that auto answer (within 2 s of the delete, when the running
+     answer was not interrupted by that speech) and keeps its events from the
+     client;
    - provider errors for `response.cancel`, `conversation.item.truncate` and
      `input_audio_buffer.speech_stopped` are swallowed because they only come from
      those races and the relay already acted on the intent.

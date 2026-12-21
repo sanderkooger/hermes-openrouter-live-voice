@@ -83,6 +83,12 @@ _GATE_MIN_CHUNKS = 15    # enough history to know the room before gating
 _GATE_ABS_MIN = 25.0     # rms below this: the room is silent, gate nothing
 _NOISE_GATE = os.environ.get("NOISE_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
 
+# Kiosk Satellite drops a speech item it judged not the user (its own echo while
+# talking over an answer) with conversation.item.delete. Qwen ignores the delete
+# and may answer that audio anyway: inside this window an auto-created response is
+# cancelled and its events are kept from the client.
+_DROP_ECHO_WINDOW_S = 2.0
+
 # The kiosk's own local tool ("Call it when the user says goodbye, thanks you and is
 # done, or asks you to stop listening. Say a short goodbye in the same response.").
 # The relay's tool list replaces the client's, so it offers this one itself and ends
@@ -151,6 +157,10 @@ class RealtimeRelay:
         # Satellite re-asks for a turn it thinks unanswered; a cue for a turn that
         # was already answered would answer it twice.
         self._turn_open = False
+        # Echo speech the client dropped (conversation.item.delete): an auto answer
+        # it may still provoke is cancelled quietly (see _DROP_ECHO_WINDOW_S).
+        self._suppress_auto_until = 0.0
+        self._muted_response = False
         # The client is being shown a placeholder response while Hermes works.
         self._hold_open = False
         self._holds = 0
@@ -242,6 +252,18 @@ class RealtimeRelay:
         if etype != "input_audio_buffer.append":
             self._last_client_type = str(etype)
         if etype in _UNSUPPORTED_CLIENT_EVENTS:
+            if etype == "conversation.item.delete":
+                # Kiosk Satellite drops a speech item it judged not the user (its
+                # own echo while talking over an answer). Qwen ignores the delete
+                # and answers the audio anyway: cancel that answer.
+                if (not self._idle.is_set() and self._auto_created
+                        and not self._speech_since_created):
+                    # The response running now started after the speech: it is the
+                    # echo's answer, not the answer the echo interrupted.
+                    log.debug("%s: cancelling the auto answer to dropped (echo) speech", self._label)
+                    await self._send_up(rt.build_response_cancel())
+                else:
+                    self._suppress_auto_until = time.monotonic() + _DROP_ECHO_WINDOW_S
             log.debug("%s: dropping unsupported client event %s", self._label, etype)
             return
         if etype == "session.update":
@@ -491,15 +513,27 @@ class RealtimeRelay:
             self._turn_open = False  # this response is the answer
             self._hold_open = False  # a real response takes the placeholder's place
             self._changed.set()
+            if self._auto_created and now <= self._suppress_auto_until:
+                # Answer to speech the client already dropped as echo: cancel it and
+                # keep it from the client (it must not come back to life as speech).
+                self._suppress_auto_until = 0.0
+                self._muted_response = True
+                log.debug("%s: cancelling the auto answer to dropped (echo) speech", self._label)
+                await self._send_up(rt.build_response_cancel())
+                return
         elif isinstance(parsed, rt.ResponseDone):
             self._idle.set()
             self._changed.set()
-            await self._send_client(event)
+            if self._muted_response:
+                self._muted_response = False  # the cancelled echo answer stays hidden
+            else:
+                await self._send_client(event)
             if any(not call.answering for call in self._calls.values()):
                 await self._open_hold()
             return
         elif isinstance(parsed, rt.SpeechStarted):
             self._speech_since_created = True
+            self._suppress_auto_until = 0.0  # new speech: the echo window is over
         elif isinstance(parsed, rt.SpeechStopped):
             self._turn_open = True
             if self._auto_response:
@@ -538,6 +572,8 @@ class RealtimeRelay:
                 return
             await self._on_function_call(parsed)
             return  # never forward the relay's own tool calls: it owns that loop
+        if self._muted_response and not str(etype or "").startswith("input_audio_buffer."):
+            return  # the cancelled echo answer's events stay hidden
         await self._send_client(event)
 
     async def _on_function_call(self, call: rt.FunctionCall) -> None:

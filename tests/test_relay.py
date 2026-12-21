@@ -708,3 +708,21 @@ def test_client_offered_tools_are_kept_and_their_calls_go_to_the_client(tmp_path
             while not any(e["type"] == "response.create" for e in up.sent):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
+
+
+async def test_dropped_echo_speech_cancels_the_auto_answer(tmp_path: Path) -> None:
+    """Kiosk Satellite drops echo speech with conversation.item.delete; Qwen ignores
+    the delete and answers the audio anyway — the relay cancels that answer silently."""
+    async with relaying(tmp_path) as (up, client, _):
+        up.feed({"type": "input_audio_buffer.speech_stopped", "item_id": "i1"})
+        await settle()
+        client.send({"type": "conversation.item.delete", "item_id": "i1"})
+        await settle()
+        up.feed(CREATED)  # the VAD's answer, auto-created
+        await wait_for(lambda: "response.cancel" in up.types())
+        assert not any(e["type"] == "response.created" for e in client.received)
+        up.feed({"type": "response.output_audio.delta", "delta": B64})
+        up.feed(DONE)
+        await settle()
+        assert not any(e["type"] == "response.done" for e in client.received)
+        assert not any(e["type"] == "response.output_audio.delta" for e in client.received)
