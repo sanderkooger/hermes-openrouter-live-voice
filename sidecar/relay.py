@@ -90,6 +90,9 @@ _NOISE_GATE = os.environ.get("NOISE_GATE", "1").strip().lower() not in ("0", "fa
 _GEMINI_BARGE_LEVEL = float(os.environ.get("GEMINI_BARGE_LEVEL", "1200"))
 _GEMINI_BARGE_CHUNKS = 3
 _GEMINI_ECHO_MARGIN = 3.0
+# After a barge the mic stays open this long past the last loud chunk (so the rest
+# of the sentence is heard, and her next answer can be muted again).
+_GEMINI_LISTEN_HOLD_S = float(os.environ.get("GEMINI_LISTEN_HOLD_S", "0.6"))
 
 # Kiosk Satellite drops a speech item it judged not the user (its own echo while
 # talking over an answer) with conversation.item.delete. Qwen ignores the delete
@@ -139,6 +142,7 @@ class RealtimeRelay:
         self._gemini_held: deque[str] = deque(maxlen=12)
         self._gemini_barge = False
         self._gemini_loud_run = 0
+        self._gemini_last_loud = 0.0
         self._tool_name = persona.delegate_tool_name
         self._calls: dict[str, _PendingCall] = {}
         self._call_names: dict[str, str] = {}
@@ -296,6 +300,7 @@ class RealtimeRelay:
                 # The kiosk's own talk-over rule says it is the user: open the mic so
                 # Gemini hears the speech and interrupts itself.
                 self._gemini_barge = True
+                self._gemini_last_loud = time.monotonic()
                 for held in list(self._gemini_held):
                     await self._send_up({"type": "input_audio_buffer.append", "audio": held})
                 self._gemini_held.clear()
@@ -356,8 +361,8 @@ class RealtimeRelay:
                 self._turn_open = True
         if etype == "input_audio_buffer.append":
             event = self._gate_audio(event)
-            if self._gemini and not self._idle.is_set() and not self._gemini_barge:
-                event = await self._gemini_mute_or_barge(event)
+            if self._gemini:
+                event = await self._gemini_audio(event)
         if event is not None:
             await self._send_up(event)
 
@@ -386,21 +391,36 @@ class RealtimeRelay:
             return max(_GEMINI_BARGE_LEVEL, med * _GEMINI_ECHO_MARGIN)
         return _GEMINI_BARGE_LEVEL
 
-    async def _gemini_mute_or_barge(self, event: dict[str, Any]) -> dict[str, Any] | None:
-        """While Gemini answers: mute the mic (own echo would interrupt her), unless
-        the microphone shows the user talking over (3 loud chunks over the echo floor)
-        — then flush the held-back audio and open the mic so Gemini interrupts itself.
-        Returns the event to forward (None when it stayed muted)."""
+    async def _gemini_audio(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Gemini barge-in state machine.
+
+        * response playing, mic closed: chunks are muted (own echo would interrupt
+          her) and held back; 3 loud chunks over the echo floor open the mic (barge).
+        * mic open (barge): audio passes through; the mic closes again once the level
+          stayed quiet for _GEMINI_LISTEN_HOLD_S — the rest of the sentence gets
+          through, then the next answer is echo-protected again.
+        * no response playing: audio passes untouched.
+        """
         audio = event.get("audio")
         level = self._pcm_level(audio)
         if level is None:
             return event
+        if self._gemini_barge:
+            if level >= self._gemini_threshold():
+                self._gemini_last_loud = time.monotonic()
+            elif time.monotonic() - self._gemini_last_loud > _GEMINI_LISTEN_HOLD_S:
+                self._gemini_barge = False
+                log.debug("%s: user paused — muting the mic again", self._label)
+            return event
+        if self._idle.is_set():
+            return event  # no answer playing: the mic is in the user's hands
         self._echo_levels.append(level)
         if level >= self._gemini_threshold():
             self._gemini_loud_run += 1
             if self._gemini_loud_run >= _GEMINI_BARGE_CHUNKS:
                 self._gemini_barge = True
                 self._gemini_loud_run = 0
+                self._gemini_last_loud = time.monotonic()
                 log.info("%s: barge-in detected (Gemini) — opening the mic", self._label)
                 for held in list(self._gemini_held):
                     await self._send_up({"type": "input_audio_buffer.append", "audio": held})
@@ -610,7 +630,6 @@ class RealtimeRelay:
             self._created += 1
             self._last_created_at = now
             self._speech_since_created = False
-            self._gemini_barge = False
             self._gemini_loud_run = 0
             self._echo_levels.clear()
             self._gemini_held.clear()
@@ -658,6 +677,12 @@ class RealtimeRelay:
             if param in _IGNORED_ERROR_PARAMS:
                 log.debug("%s: ignoring upstream error for %s: %s",
                           self._label, param, parsed.message)
+                return
+            if (self._gemini and err.get("code") == "invalid_item"
+                    and "call_id" in parsed.message):
+                # The client answered a tool call from a response Gemini already
+                # interrupted: the call is gone upstream, nothing to do.
+                log.debug("%s: ignoring late function_call_output: %s", self._label, parsed.message)
                 return
             log.warning("%s: upstream error after client %s: %s (code=%s param=%s type=%s)",
                         self._label, self._last_client_type or "?", parsed.message,
