@@ -123,6 +123,7 @@ class VoiceSession:
         delegate_tool_name: str = "ask_hermes",
         transcription_model: str | None = None,
         turn_detection: dict[str, Any] | None = None,
+        accent: str | None = None,
         label: str = "session",
     ) -> None:
         self._up = upstream
@@ -134,6 +135,7 @@ class VoiceSession:
         self._tool_name = delegate_tool_name
         self._transcription_model = transcription_model
         self._turn_detection = turn_detection
+        self._accent = accent
         self._label = label
 
         self.turn = TurnState(self._quirks)
@@ -168,6 +170,11 @@ class VoiceSession:
         down_task: asyncio.Task[None] | None = None
         try:
             await self._up.send(self.session_update())
+            if self._accent:
+                # System instructions alone often don't move the accent; conversation
+                # text does (the same way an ask_hermes round-trip used to prime it).
+                await self._up.send(rt.build_text_message(
+                    f"The user wants this speaking style for every reply: {self._accent}."))
             up_task = asyncio.create_task(self._pump_upstream(), name=f"{self._label}-up")
             down_task = asyncio.create_task(self._pump_browser(), name=f"{self._label}-down")
             done, _ = await asyncio.wait({up_task, down_task}, return_when=asyncio.FIRST_COMPLETED)

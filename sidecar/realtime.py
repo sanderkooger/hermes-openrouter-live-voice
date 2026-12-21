@@ -165,6 +165,19 @@ def build_function_call_output(call_id: str, output: str) -> Event:
     }
 
 
+def build_text_message(text: str, role: str = "system") -> Event:
+    """A conversation message item (no audio): used to seed a style instruction.
+
+    Voice models take accent cues more reliably from conversation text than from
+    the session's system instructions (observed with Gemini Live via OpenRouter).
+    """
+    return {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": role,
+                 "content": [{"type": "input_text", "text": text}]},
+    }
+
+
 def build_response_create() -> Event:
     return {"type": "response.create"}
 

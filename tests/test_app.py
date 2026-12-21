@@ -440,6 +440,12 @@ def test_ws_accent_hint_is_appended_to_the_instructions(tmp_path: Path) -> None:
         assert first["state"] == "connecting"
         assert "Speaking style requested by the user: posh British" in session["instructions"]
         assert session["instructions"].startswith("You are the voice")
+        # ... and a conversation message seeds the accent (system instructions alone
+        # did not move Gemini's accent; a conversation round-trip did).
+        up = log[-1][1]
+        seeds = [e for e in up.sent if e.get("type") == "conversation.item.create"
+                 and e["item"].get("role") == "system"]
+        assert seeds and "posh British" in seeds[0]["item"]["content"][0]["text"]
         # Without the hint the persona instructions are sent unchanged.
         first, session = connect_once(client, "persona=assistant", log)
         assert "Speaking style requested" not in session["instructions"]
