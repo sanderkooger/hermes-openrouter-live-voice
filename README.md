@@ -203,6 +203,11 @@ connects, so a switch takes effect on the next connect.
 
 To check a model before adding it: `python scripts/probe.py <slug>`.
 
+**Voice style and labels.** A `voice_style:` line in the persona (e.g. *"Speak English with a refined British
+accent."*) is seeded as a conversation message in every live session — some models (Gemini Live) follow the accent
+from conversation text but not from system instructions. The web UI's *Accent / style hint* field sends the same
+thing per session (`/ws?accent=…`). Per-voice labels for the picker go under a model entry with `voice_labels:`.
+
 ## Choosing a voice model (cost table)
 
 Prices as published by OpenRouter **at the time of writing (December 2026)** — check the model pages before

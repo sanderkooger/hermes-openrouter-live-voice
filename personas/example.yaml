@@ -62,3 +62,23 @@ hermes_profile: assistant
 # Enable user-speech transcripts in the UI by naming a transcription model the voice
 # model accepts (sent as audio.input.transcription.model). Leave unset if unsure.
 # transcription_model: whisper-1
+
+# Speaking style (accent, register) seeded as a conversation message in every live
+# session (web and relay). Models like Gemini Live follow this far better than the
+# system instructions — the accent is there from the first sentence instead of only
+# after a tool round-trip.
+# voice_style: "Speak English with a refined British accent (received pronunciation)."
+
+# ---- optional: turn-based voice (Wyoming bridge, Home Assistant Assist) ----------
+# `POST /api/tts` / `POST /api/stt` and the Wyoming bridge use these. Defaults:
+# tts_model qwen/qwen-audio-3.1-tts-flash, stt_model qwen/qwen-audio-3.1-asr-flash.
+# Any OpenRouter speech/transcription model works, e.g. Gemini:
+# tts_model: google/gemini-3.8-flash-tts
+# tts_voice: en-gb-commercial-1       # voice for /api/tts when it differs from `voice`
+# stt_model: google/gemini-3.5-transcribe
+
+# In a `models:` entry, `voice_labels` labels the voice picker:
+#   voices: [en-gb-commercial-1, Zephyr]
+#   voice_labels:
+#     en-gb-commercial-1: "Winchester English, female, 23"
+#     Zephyr: "American, female, young"

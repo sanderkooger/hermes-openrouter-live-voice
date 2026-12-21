@@ -49,8 +49,10 @@ hermes_profile: assistant
 | `delegate_tool_name` | string | no | `ask_hermes` | Name of the function declared to the voice model. If you change it, change it in `instructions` too. |
 | `delegate_timeout_s` | number | no | `300` | Read timeout for one delegate call (1–3600). Agent loops can be slow. |
 | `transcription_model` | string | no | unset | If set, sent as `audio.input.transcription.model` to request transcripts of the user's speech. Support and accepted values depend on the voice model; leave unset if unsure. |
-| `tts_model` | string | no | `qwen/qwen-audio-3.1-tts-flash` | Model used by `POST /api/tts` (turn-based TTS for the Wyoming bridge). Its voices are the Qwen v3.1 names (`Emily_v3.1`, …). |
-| `stt_model` | string | no | `qwen/qwen-audio-3.1-asr-flash` | Model used by `POST /api/stt` (turn-based STT for the Wyoming bridge). |
+| `tts_model` | string | no | `qwen/qwen-audio-3.1-tts-flash` | Model used by `POST /api/tts` (turn-based TTS for the Wyoming bridge). Any OpenRouter speech model; e.g. `google/gemini-3.8-flash-tts`, whose voices include the extended library (`Zephyr`, `en-gb-commercial-1`, …) and regional accents. |
+| `tts_voice` | string | no | the persona's `voice` | Voice used by `POST /api/tts` when the request carries none. Set it when the TTS model's voice names differ from the live model's (e.g. `Zephyr` or `en-gb-commercial-1` for Gemini TTS). |
+| `stt_model` | string | no | `qwen/qwen-audio-3.1-asr-flash` | Model used by `POST /api/stt` (turn-based STT for the Wyoming bridge). Any OpenRouter transcription model, e.g. `google/gemini-3.5-transcribe`. |
+| `voice_style` | string | no | unset | Speaking style (accent, register) seeded as a conversation message right after the first `session.update` in live sessions (web and relay). Gemini Live follows that far better than the system instructions — the accent is there from the first sentence instead of only after a tool round-trip. |
 | `turn_detection` | mapping | no | per-model default | Overrides `audio.input.turn_detection` (GA fields: `type: server_vad` or `semantic_vad`, plus `threshold`, `prefix_padding_ms`, `silence_duration_ms`, `create_response`, `interrupt_response`, `eagerness`). Qwen models default to a slower VAD (`silence_duration_ms: 1200`, `prefix_padding_ms: 500`) because the bare default ends turns mid-sentence. A `models` entry may carry its own `turn_detection` to override this. |
 
 ### Voice models (`models`)
@@ -76,6 +78,7 @@ models:
 | `label` | string | no | Text shown in the model picker. Defaults to the slug. Put the price here if you like. |
 | `voice` | string | no | Voice for this model. Overrides the persona-level `voice`. |
 | `voices` | list of strings | no | Several voice names valid for this model. With two or more, the UI shows a voice picker. If `voice` is not set, the first one is used. |
+| `voice_labels` | mapping | no | Optional labels for the voice picker: `{voice name: label}`, e.g. `en-gb-commercial-1: "Winchester English, female"`. Voices without a label show as the raw name. |
 | `notes` | string | no | Free text, shown as a tooltip on the model picker. |
 
 Rules:
@@ -171,12 +174,13 @@ identically. What hermes-openrouter-live-voice does about it:
 | `openai/gpt-realtime-2.1` | Requires `session.type: "realtime"` in `session.update`. | Always sent, for every model. |
 | `x-ai/grok-voice`, `elevenlabs/*` | Ignore tools/instructions given per response. | Tools and instructions are only ever declared in `session.update`. |
 | `google/gemini-live-*` | Ignores tools; rejects `response.cancel` (sending audio is the interrupt). | No tools are declared and `response.cancel` is not sent. **`ask_hermes` does not work** — the persona can chat but cannot reach Hermes. The UI says so. |
+| `google/gemini-3.x-live` (e.g. `google/gemini-3.8-live`) | Can call tools, but cannot cancel or truncate a response (`unsupported_event`); interrupts itself when it hears speech; ignores turn-detection tuning and `response.create`. | `response.cancel` / `conversation.item.truncate` are dropped. While an answer plays the microphone is muted (her own echo would interrupt her); 3 chunks at or above `max(1200 RMS, 3× the echo median of this answer)` open it again (voice barge-in, `GEMINI_BARGE_LEVEL` overrides the floor) and the held-back audio is flushed first — new audio is what interrupts Gemini. The mic stays open across the next `response.created` until 0.6 s of quiet (`GEMINI_LISTEN_HOLD_S`). See [the relay doc](openai-realtime-relay.md#gemini-live-googlegemini-). |
 | `meta/muse-realtime-voice-*` | No function calling. | Same: no tools declared, UI warning. |
 | any | May reject `response.cancel` / `output_audio_buffer.clear`, or report "no active response". | Those errors are expected, logged at DEBUG, and never end the session. Playback is stopped in the browser regardless. |
 | any | Output events named `response.audio.delta` *or* `response.output_audio.delta` (same for transcripts). | Both spellings are accepted. |
 
 Function calling is known to work on `openai/gpt-realtime-2.1`, `fish-audio/realtime-1-mini`, `x-ai/grok-voice`,
-`qwen/qwen-audio-3.1-realtime-*` and `elevenlabs/realtime-v1-mini`. For anything else, run
+`qwen/qwen-audio-3.1-realtime-*`, `google/gemini-3.8-live` and `elevenlabs/realtime-v1-mini`. For anything else, run
 `python scripts/probe.py <slug>` first: it tells you in a few seconds whether audio and tool calls work.
 
 ## OpenRouter Realtime limits
@@ -191,10 +195,14 @@ Function calling is known to work on `openai/gpt-realtime-2.1`, `fish-audio/real
 | Endpoint | Description |
 |---|---|
 | `GET /` | The web client. `/?persona=<name>` preselects a persona. |
-| `GET /api/personas` | `[{name, display_name, voice_model, delegate_tool, available, default, allow_adhoc, models, problem?}]`. `voice_model` and `delegate_tool` describe the default model (`delegate_tool` is `null` when it cannot call tools). `models` is the ordered list `[{slug, label, voice, voices, notes, default, tools_supported}]`. `allow_adhoc` mirrors `ALLOW_ADHOC_MODELS`. Never contains keys or instructions. |
+| `GET /api/personas` | `[{name, display_name, voice_model, delegate_tool, available, default, allow_adhoc, models, problem?}]`. `voice_model` and `delegate_tool` describe the default model (`delegate_tool` is `null` when it cannot call tools). `models` is the ordered list `[{slug, label, voice, voices, voice_labels, notes, default, tools_supported}]`. `allow_adhoc` mirrors `ALLOW_ADHOC_MODELS`. Never contains keys or instructions. |
 | `GET /api/realtime-models?persona=<name>` | The realtime models available to that persona's OpenRouter key: `{"data": [{id, name, pricing, tools_supported}], "cached": bool}`. See below. |
 | `GET /healthz` | `200` + `{status, version, personas, personas_unavailable, active_sessions, max_sessions, uptime_s}`. No secrets. |
-| `WS /ws?persona=<name>[&model=<slug>][&voice=<name>]` | The audio bridge. Protocol: [architecture.md](architecture.md#wire-protocol-browser--sidecar). |
+| `POST /api/tts` | `{"persona": "<name>", "text": "…"}` (optional `voice`) → raw 24 kHz 16-bit mono PCM. Uses the persona's `tts_model` / `tts_voice`. |
+| `POST /api/stt?persona=<name>` | A WAV body → `{"text": "…"}`. Uses the persona's `stt_model`. |
+| `GET /api/usage` | Aggregated `usage.jsonl` per channel + model (sessions, duration, upstream cost, cost per hour). |
+| `WS /ws?persona=<name>[&model=<slug>][&voice=<name>][&accent=<hint>]` | The audio bridge. Protocol: [architecture.md](architecture.md#wire-protocol-browser--sidecar). |
+| `WS /realtime?persona=<name>[&model=<slug>]` | OpenAI-Realtime relay for any OpenAI-Realtime client; see [openai-realtime-relay.md](openai-realtime-relay.md). |
 
 ### `WS /ws` query parameters
 
@@ -203,6 +211,7 @@ Function calling is known to work on `openai/gpt-realtime-2.1`, `fish-audio/real
 | `persona` | Persona name. Falls back to `DEFAULT_PERSONA`. |
 | `model` | Voice model slug for this session. Omitted → the persona's default. A slug from the persona's `models` is always accepted. Any other slug is accepted only with `ALLOW_ADHOC_MODELS` on (and only if it is a well-formed `vendor/model` slug); otherwise the socket answers `{"type":"error","message":"Model <slug> is not configured for persona <name>.","fatal":true}` and closes without opening an OpenRouter session. |
 | `voice` | Voice name for this session. Used if it looks like a voice name (letters, digits, `. _ : / -`, max 64 chars); otherwise ignored in favour of the model entry's voice. |
+| `accent` | Speaking-style hint ("posh British", "slow and calm"). Appended to the instructions **and** seeded as a conversation message — some models (Gemini Live) only follow the accent from conversation text. Overrides the persona's `voice_style` for this session. |
 
 ### `GET /api/realtime-models`
 

@@ -107,6 +107,32 @@ same voice, same `ask_hermes` tool routed to your Hermes profile.
    and settled so the model does not answer a stale task. With the placeholder open,
    Kiosk Satellite sends that cancel when the user talks over the wait.
 
+### Gemini Live (`google/gemini-*`)
+
+Gemini Live speaks a slightly different dialect over the same schema. For those models the relay:
+
+- **drops `response.cancel` and `conversation.item.truncate`** — Gemini answers
+  `unsupported_event` to both, and interrupts itself when it hears new audio. A
+  client cancel still counts as a barge-in signal: it opens the microphone.
+- **mutes the microphone while an answer plays** (chunks go out as silence): with
+  *Talk over* on the kiosk streams its own echo, and Gemini would interrupt herself
+  on it. Echo levels are sampled per answer.
+- **opens the microphone on a voice barge-in**: three chunks at or above
+  `max(1200 RMS, 3× the echo median of this answer)` (Kiosk Satellite's talk-over
+  rule; `GEMINI_BARGE_LEVEL` overrides the floor). The held-back audio (about a
+  second) is flushed first, then live audio flows, so Gemini hears the user and
+  interrupts itself. The mic stays open across the next `response.created` until
+  0.6 s of quiet (`GEMINI_LISTEN_HOLD_S`) — otherwise the tail of the sentence is
+  cut off.
+- swallows `invalid_item` "unknown or already resolved call_id" errors from a
+  `function_call_output` sent for a call from an already-interrupted response.
+
+Gemini also ignores turn-detection tuning (`silence_duration_ms`, …) — its own VAD
+decides — and refuses `response.create`; tools work and `ask_hermes` works. When
+the session uses a `voice_style`, the relay seeds it as a conversation message
+right after the first `session.update` (Gemini follows accent cues from conversation
+text, not from system instructions).
+
 ### Known limits with Kiosk Satellite
 
 - **The kiosk no longer decides whose speech counts.** Its OpenAI provider keeps the

@@ -23,10 +23,11 @@ settings, so no second service holds a secret:
 | `POST /api/tts` | `{"persona": "assistant", "text": "..."}` (optional `voice`) | raw 24 kHz 16-bit mono PCM |
 | `POST /api/stt?persona=assistant` | a WAV file as the request body | `{"text": "..."}` |
 
-Defaults per persona, override with `tts_model:` / `stt_model:` in the persona YAML:
+Defaults per persona, override with `tts_model:` / `tts_voice:` / `stt_model:` in the persona YAML:
 
 - `tts_model: qwen/qwen-audio-3.1-tts-flash` — voices are Qwen v3.1 names (`Emily_v3.1`, `Eric_v3.1`, `David_v3.1`, …); the persona's own `voice` is used.
-- `stt_model: qwen/qwen-audio-3.1-asr-flash` — multilingual ASR, language is auto-detected.
+- `tts_voice:` — voice for `/api/tts` when the TTS model's names differ from the live model's. For example a Gemini TTS model: `tts_model: google/gemini-3.8-flash-tts` with `tts_voice: en-gb-commercial-1` (Winchester English) or `Zephyr` (the extended voice library gives regional accents straight away).
+- `stt_model: qwen/qwen-audio-3.1-asr-flash` — multilingual ASR, language is auto-detected. Swap it for another OpenRouter transcription model if you prefer, e.g. `google/gemini-3.5-transcribe`.
 
 ## 2. Run the Wyoming bridge
 
@@ -36,8 +37,11 @@ The bridge speaks Wyoming in front of the two endpoints.
 
 With Docker Compose the repository's `docker-compose.yml` already contains a second
 service (`hermes-openrouter-live-voice-wyoming`) that runs the bridge for the example
-persona on port 10310 and shares the sidecar's network namespace. Change `--persona`
-or the port there, or run it yourself:
+persona on port 10310, publishes that port itself and reaches the sidecar at
+`http://hermes-openrouter-live-voice:8787`. Keep the bridge in its own network
+namespace (as the repo's compose file does) rather than `network_mode: service:…`:
+a shared namespace is stranded every time the sidecar container is recreated.
+Change `--persona` or the port there, or run it yourself:
 
 ```bash
 python -m sidecar.wyoming_bridge --persona assistant --port 10310 \
