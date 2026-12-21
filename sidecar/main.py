@@ -525,6 +525,14 @@ def create_app(
             except Exception:  # noqa: BLE001
                 pass
 
+    @app.middleware("http")
+    async def no_store_client_files(request: Request, call_next):
+        # The UI's JS changes with releases; a cached app.js hides new controls.
+        response = await call_next(request)
+        if request.url.path in ("/", "/index.html", "/app.js", "/worklet.js"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     if settings.client_dir.is_dir():
         app.mount("/", StaticFiles(directory=settings.client_dir, html=True), name="client")
     else:
