@@ -369,6 +369,14 @@ def create_app(
             await browser.fail(str(exc), 1008)
             return
         tools = choice.tools_supported
+        # Optional per-session speaking-style hint from the web UI ("accent").
+        # Voice models take accent cues from prompt text (Gemini docs); some
+        # (Gemini's US conditioning, Qwen's fixed voices) may ignore it.
+        accent = " ".join((ws.query_params.get("accent") or "").split())[:200]
+        instructions = persona.instructions
+        if accent:
+            instructions += (f"\n\nSpeaking style requested by the user: {accent}. "
+                             "Use this accent and register in every reply.")
         if state["sessions"] >= settings.max_sessions:
             await browser.fail(f"Too many voice sessions (max {settings.max_sessions}).", 1013)
             return
@@ -403,7 +411,7 @@ def create_app(
                     timeout_s=persona.delegate_timeout_s,
                 ),
                 model=choice.slug,
-                instructions=persona.instructions,
+                instructions=instructions,
                 voice=choice.voice,
                 delegate_tool_name=persona.delegate_tool_name,
                 transcription_model=persona.transcription_model,
@@ -413,7 +421,7 @@ def create_app(
             await session.run()  # closes upstream in its own finally
             upstream = None
             state["usage"].record(channel="web", persona=persona.name, model=choice.slug,
-                                  voice=choice.voice, session=label,
+                                  voice=choice.voice, session=label, accent=accent or None,
                                   duration_s=round(time.monotonic() - t0, 2),
                                   close_reason=session.close_reason,
                                   cost_usd=session.cost_usd, upstream_ms=session.upstream_ms)

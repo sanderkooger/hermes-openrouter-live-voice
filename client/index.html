@@ -25,6 +25,8 @@
     select, button { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--border);
                      border-radius:8px; padding:9px 12px; }
     select { flex:1; min-width:160px; }
+    input[type=text] { flex:1; min-width:160px; font:inherit; color:inherit; background:var(--bg);
+                       border:1px solid var(--border); border-radius:8px; padding:9px 12px; }
     button { cursor:pointer; background:var(--accent); border-color:var(--accent); color:#fff;
              font-weight:600; min-width:120px; }
     button.live { background:var(--danger); border-color:var(--danger); }
@@ -62,6 +64,11 @@
         <select id="modelSel" aria-label="Voice model" title="Voice model" disabled></select>
         <select id="voiceSel" aria-label="Voice" title="Voice" hidden></select>
         <button id="toggle" disabled>Connect</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input type="text" id="accent" maxlength="200" autocomplete="off"
+               aria-label="Accent or style hint"
+               placeholder="Accent / style hint (optional) — e.g. posh British">
       </div>
       <label id="allModelsRow" class="opt" hidden>
         <input type="checkbox" id="allModels"> Show all OpenRouter models

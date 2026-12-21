@@ -431,3 +431,15 @@ async def test_probe_no_tools_and_failures() -> None:
         assert code == 1 and "HTTP 403" in out and "Global" in out
         code, out = await run_probe(url, key=None)
         assert code == 2 and "OPENROUTER_API_KEY is not set" in out
+
+
+def test_ws_accent_hint_is_appended_to_the_instructions(tmp_path: Path) -> None:
+    log: list = []
+    with TestClient(make_app(tmp_path, recording_factory(log))) as client:
+        first, session = connect_once(client, "persona=assistant&accent=posh%20British", log)
+        assert first["state"] == "connecting"
+        assert "Speaking style requested by the user: posh British" in session["instructions"]
+        assert session["instructions"].startswith("You are the voice")
+        # Without the hint the persona instructions are sent unchanged.
+        first, session = connect_once(client, "persona=assistant", log)
+        assert "Speaking style requested" not in session["instructions"]

@@ -10,7 +10,7 @@ const ui = {
   persona: $("persona"), toggle: $("toggle"), dot: $("dot"), status: $("statusText"),
   meter: $("meter").firstElementChild, notice: $("notice"), log: $("log"), model: $("model"),
   modelSel: $("modelSel"), voiceSel: $("voiceSel"), allRow: $("allModelsRow"), all: $("allModels"),
-  usageBox: $("usageBox"), usage: $("usage"),
+  usageBox: $("usageBox"), usage: $("usage"), accent: $("accent"),
 };
 
 let personas = [];
@@ -127,6 +127,8 @@ function wsUrl(name) {
   const params = new URLSearchParams({ persona: name });
   if (ui.modelSel.value) params.set("model", ui.modelSel.value);
   if (!ui.voiceSel.hidden && ui.voiceSel.value) params.set("voice", ui.voiceSel.value);
+  const accent = (ui.accent.value || "").trim();
+  if (accent) params.set("accent", accent);
   url.search = "?" + params.toString();
   return url.toString();
 }
