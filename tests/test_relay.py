@@ -308,8 +308,8 @@ class FakeClient:
 
 @asynccontextmanager
 async def relaying(tmp_path: Path, delegate: FakeDelegate | None = None, session: bool = True,
-                    model: str | None = None):
-    (tmp_path / "assistant.yaml").write_text(GOOD, encoding="utf-8")
+                    model: str | None = None, persona_yaml: str | None = None):
+    (tmp_path / "assistant.yaml").write_text(persona_yaml or GOOD, encoding="utf-8")
     persona = load_personas(tmp_path, ENV).get("assistant")
     assert persona is not None
     up, client = FakeUpstream(), FakeClient()
@@ -775,3 +775,11 @@ async def test_gemini_relay_drops_cancel_truncate_and_mutes_echo(tmp_path: Path)
         appended = [e for e in up.sent if e["type"] == "input_audio_buffer.append"]
         assert appended[-1]["audio"] == quiet
         assert not any("barge-in detected" in "" for _ in ())  # (log only)
+
+
+async def test_relay_seeds_the_persona_voice_style_as_a_message(tmp_path: Path) -> None:
+    yaml = GOOD + "\nvoice_style: posh British accent\n"
+    async with relaying(tmp_path, model="google/gemini-3.8-live", persona_yaml=yaml) as (up, client, _):
+        seeds = [e for e in up.sent if e.get("type") == "conversation.item.create"
+                 and e["item"].get("role") == "system"]
+        assert seeds and "posh British accent" in seeds[0]["item"]["content"][0]["text"]

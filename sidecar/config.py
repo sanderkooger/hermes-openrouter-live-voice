@@ -135,6 +135,10 @@ class PersonaFile(BaseModel):
     tts_model: str | None = None
     # Optional: TTS voice for POST /api/tts (None -> the persona's live voice).
     tts_voice: str | None = None
+    # Optional: short speaking-style line seeded as conversation text in live
+    # sessions (accent/register — Gemini Live follows conversation text more than
+    # system instructions).
+    voice_style: str | None = None
     # Optional: STT model for POST /api/stt (default qwen/qwen-audio-3.1-asr-flash).
     stt_model: str | None = None
     # Optional `audio.input.turn_detection` override for every model of this persona
@@ -252,6 +256,7 @@ class Persona:
     tts_model: str | None = None  # POST /api/tts; None -> DEFAULT_TTS_MODEL
     tts_voice: str | None = None  # POST /api/tts; None -> the persona's live voice
     stt_model: str | None = None  # POST /api/stt; None -> DEFAULT_STT_MODEL
+    voice_style: str | None = None  # seeded as a conversation message in live sessions
 
     def __post_init__(self) -> None:
         if not self.models:  # personas built without an explicit list get the single default
@@ -417,6 +422,7 @@ def resolve_persona(spec: PersonaFile, env: Mapping[str, str]) -> Persona:
         transcription_model=spec.transcription_model,
         tts_model=spec.tts_model,
         tts_voice=spec.tts_voice,
+        voice_style=spec.voice_style,
         stt_model=spec.stt_model,
         openrouter_api_key=SecretStr(or_key),
         hermes_api_key=SecretStr(hermes_key),

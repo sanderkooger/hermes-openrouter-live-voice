@@ -417,6 +417,7 @@ def create_app(
                 transcription_model=persona.transcription_model,
                 turn_detection=choice.turn_detection,
                 accent=accent or None,
+                voice_style=persona.voice_style,
                 label=label,
             )
             await session.run()  # closes upstream in its own finally

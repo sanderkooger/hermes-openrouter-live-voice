@@ -132,6 +132,7 @@ class RealtimeRelay:
         self._delegate = delegate
         self._label = label
         self._model = model or ""
+        self._style_seeded = False
         # Gemini Live (OpenRouter translation) cannot cancel or truncate a response
         # (new audio interrupts it) and it auto-interrupts on any speech it hears —
         # including the client's own echo unless we mute the mic while it speaks.
@@ -365,6 +366,13 @@ class RealtimeRelay:
                 event = await self._gemini_audio(event)
         if event is not None:
             await self._send_up(event)
+        if (etype == "session.update" and not self._style_seeded
+                and self._persona.voice_style):
+            self._style_seeded = True
+            # Gemini Live takes accent cues better from conversation text than from
+            # the system instructions: seed the persona's speaking style once.
+            await self._send_up(rt.build_text_message(
+                f"The user wants this speaking style for every reply: {self._persona.voice_style}."))
 
     @staticmethod
     def _pcm_level(audio_b64: Any) -> float | None:
