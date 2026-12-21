@@ -209,14 +209,19 @@ relying on them. "Tools" means function calling works, which `ask_hermes` requir
 
 | Model | Price | Tools (`ask_hermes`) | Notes |
 |---|---|---|---|
-| `fish-audio/realtime-1-mini` | $1.20 / hour | ✅ | Full duplex. Good default. |
-| `qwen/qwen-audio-3.1-realtime-flash` | $0.93 in / $1.87 out per M audio tokens | ✅ | |
+| `qwen/qwen-audio-3.1-realtime-flash` | $0.93 in / $1.87 out per M audio tokens | ✅ | Cheapest by far (~$0.05 / hour measured). Multilingual by ear. |
+| `qwen/qwen-audio-3.1-realtime-plus` | $6.40 in / $24 out per M audio tokens | ✅ | Premium Qwen tier (~$0.5 / hour). |
+| `google/gemini-3.8-live` | $3 in / $12 out per M audio tokens | ❌ | **Cannot reach Hermes.** Ignores tools, rejects `response.cancel`. Multilingual. |
+| `google/gemini-live-1` | $3 in / $12 out per M audio tokens | ❌ | **Cannot reach Hermes.** Ignores tools, rejects `response.cancel`. |
+| `google/gemini-live-duplex-1` | $0.09 / min ($5.40 / hour) | ❌ | Audio-visual full duplex; same Gemini limits. |
+| `microsoft/realtime-flash-1` | $4 in / $25 out per M audio tokens | not verified | Azure voices (`en-US-GuyNeural`, …). |
+| `microsoft/azure-realtime` | $32 in / $64 out per M audio tokens | not verified | Rejected our GA `session.update` voice shape. |
+| `meta/muse-realtime-voice-1.0` | $0.02 / min ($1.20 / hour) | ❌ | **Cannot reach Hermes.** Chat only. |
+| `fish-audio/realtime-1-mini` | $1.20 / hour | ✅ | Full duplex, flat rate. |
+| `elevenlabs/realtime-v1-mini` | $0.08 / min ($4.80 / hour) | ✅ | Ignores per-response tools/instructions (not used here). |
 | `openai/gpt-realtime-2.1` | $32 in / $64 out per M audio tokens | ✅ | Needs `session.type: "realtime"` (always sent). |
 | `x-ai/grok-voice` | $0.08 / min ($4.80 / hour) | ✅ | Ignores per-response tools/instructions (not used here). |
-| `elevenlabs/realtime-v1-mini` | $0.08 / min + LLM tokens | ✅ | Ignores per-response tools/instructions (not used here). |
-| `openai/gpt-live-1` | $0.05 / min ($3.00 / hour) | not verified | Try `scripts/probe.py` first. |
-| `meta/muse-realtime-voice-1.0` | $0.02 / min ($1.20 / hour) | ❌ | **Cannot reach Hermes.** Chat only. |
-| `google/gemini-live-1` | $3 in / $12 out per M audio tokens | ❌ | **Cannot reach Hermes.** Ignores tools, rejects `response.cancel`. |
+| `openai/gpt-live-1` / `gpt-live-1.2` | $0.05 / min ($3.00 / hour) | — | Not on the OpenAI-Realtime-compatible socket (separate `openai_live` protocol; WS connect returns 403). |
 
 Things that affect your bill:
 
