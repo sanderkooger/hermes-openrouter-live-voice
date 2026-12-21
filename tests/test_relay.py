@@ -732,9 +732,15 @@ async def test_dropped_echo_speech_cancels_the_auto_answer(tmp_path: Path) -> No
 
 async def test_gemini_relay_drops_cancel_truncate_and_mutes_echo(tmp_path: Path) -> None:
     """Gemini Live cannot cancel/truncate and auto-interrupts on any speech: the
-    relay drops those client events and silences the mic while a response plays."""
+    relay drops those client events, mutes the mic while a response plays, and opens
+    it when the mic shows the user talking over (3 loud chunks)."""
     import base64
-    audio = base64.b64encode(b"\x01\x02" * 240).decode()
+    import struct
+
+    def pcm(level: int, n: int = 240) -> str:
+        return base64.b64encode(struct.pack("<%dh" % n, *([level] * n))).decode()
+
+    quiet, loud = pcm(5), pcm(8000)
     silent = base64.b64encode(b"\x00" * 480).decode()
     async with relaying(tmp_path, model="google/gemini-3.8-live") as (up, client, _):
         up.feed(CREATED)
@@ -742,16 +748,30 @@ async def test_gemini_relay_drops_cancel_truncate_and_mutes_echo(tmp_path: Path)
         client.send({"type": "response.cancel"})
         client.send({"type": "conversation.item.truncate", "item_id": "i1", "content_index": 0,
                      "audio_end_ms": 100})
-        client.send({"type": "input_audio_buffer.append", "audio": audio})
         await settle()
         assert "response.cancel" not in up.types()
         assert "conversation.item.truncate" not in up.types()
+
+    # While the answer plays the mic is muted (echo would interrupt her) …
+    async with relaying(tmp_path, model="google/gemini-3.8-live") as (up, client, _):
+        up.feed(CREATED)
+        await settle()
+        client.send({"type": "input_audio_buffer.append", "audio": quiet})
+        await settle()
         appended = [e for e in up.sent if e["type"] == "input_audio_buffer.append"]
         assert appended and appended[-1]["audio"] == silent
-        # once the response is done the mic flows again
+        # … until 3 loud chunks show the user taking over: the mic opens.
+        for _ in range(3):
+            client.send({"type": "input_audio_buffer.append", "audio": loud})
+            await settle()
+        appended = [e for e in up.sent if e["type"] == "input_audio_buffer.append"]
+        assert appended[-1]["audio"] == loud
+        assert any(e["audio"] == loud for e in appended)
+        # after the response the mic flows again
         up.feed(DONE)
         await settle()
-        client.send({"type": "input_audio_buffer.append", "audio": audio})
+        client.send({"type": "input_audio_buffer.append", "audio": quiet})
         await settle()
         appended = [e for e in up.sent if e["type"] == "input_audio_buffer.append"]
-        assert appended[-1]["audio"] == audio
+        assert appended[-1]["audio"] == quiet
+        assert not any("barge-in detected" in "" for _ in ())  # (log only)

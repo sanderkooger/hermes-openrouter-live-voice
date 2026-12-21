@@ -83,6 +83,14 @@ _GATE_MIN_CHUNKS = 15    # enough history to know the room before gating
 _GATE_ABS_MIN = 25.0     # rms below this: the room is silent, gate nothing
 _NOISE_GATE = os.environ.get("NOISE_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
 
+# Gemini Live has no cancel: new audio interrupts it. The relay keeps the mic
+# muted while an answer plays (the kiosk sends her own echo) and reopens it when
+# the microphone shows real speech well above the echo/room floor. Thresholds
+# mirror Kiosk Satellite's talk-over rule (bargeInLevel 1200, 3 chunks, 3x echo).
+_GEMINI_BARGE_LEVEL = float(os.environ.get("GEMINI_BARGE_LEVEL", "1200"))
+_GEMINI_BARGE_CHUNKS = 3
+_GEMINI_ECHO_MARGIN = 3.0
+
 # Kiosk Satellite drops a speech item it judged not the user (its own echo while
 # talking over an answer) with conversation.item.delete. Qwen ignores the delete
 # and may answer that audio anyway: inside this window an auto-created response is
@@ -125,6 +133,12 @@ class RealtimeRelay:
         # (new audio interrupts it) and it auto-interrupts on any speech it hears —
         # including the client's own echo unless we mute the mic while it speaks.
         self._gemini = self._model.lower().startswith("google/gemini")
+        # Gemini barge-in: echo levels measured during the running answer, a small
+        # ring of held-back audio (flushed on barge) and the loud-run counter.
+        self._echo_levels: deque[float] = deque(maxlen=100)
+        self._gemini_held: deque[str] = deque(maxlen=12)
+        self._gemini_barge = False
+        self._gemini_loud_run = 0
         self._tool_name = persona.delegate_tool_name
         self._calls: dict[str, _PendingCall] = {}
         self._call_names: dict[str, str] = {}
@@ -279,6 +293,12 @@ class RealtimeRelay:
             if etype == "response.cancel":
                 await self._cancel_calls()
                 self._turn_open = True
+                # The kiosk's own talk-over rule says it is the user: open the mic so
+                # Gemini hears the speech and interrupts itself.
+                self._gemini_barge = True
+                for held in list(self._gemini_held):
+                    await self._send_up({"type": "input_audio_buffer.append", "audio": held})
+                self._gemini_held.clear()
             log.debug("%s: dropping client %s (Gemini Live cannot cancel/truncate)", self._label, etype)
             return
         if etype == "session.update":
@@ -336,18 +356,64 @@ class RealtimeRelay:
                 self._turn_open = True
         if etype == "input_audio_buffer.append":
             event = self._gate_audio(event)
-            if self._gemini and not self._idle.is_set():
-                # The answer is playing; the kiosk's mic also carries her voice.
-                # Gemini interrupts on speech, so her own echo would cut her off.
-                audio = event.get("audio")
-                if isinstance(audio, str) and audio:
-                    try:
-                        n = len(base64.b64decode(audio))
-                    except ValueError:
-                        n = 0
-                    if n:
-                        event = {**event, "audio": base64.b64encode(b"\x00" * n).decode()}
-        await self._send_up(event)
+            if self._gemini and not self._idle.is_set() and not self._gemini_barge:
+                event = await self._gemini_mute_or_barge(event)
+        if event is not None:
+            await self._send_up(event)
+
+    @staticmethod
+    def _pcm_level(audio_b64: Any) -> float | None:
+        """RMS of a base64 16-bit PCM chunk (what a voice level meter reads)."""
+        if not isinstance(audio_b64, str) or not audio_b64:
+            return None
+        try:
+            pcm = base64.b64decode(audio_b64)
+        except ValueError:
+            return None
+        n = len(pcm) - (len(pcm) % 2)
+        if n < 2:
+            return None
+        samples = array.array("h")
+        samples.frombytes(pcm[:n])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        return math.sqrt(sum(x * x for x in samples) / len(samples))
+
+    def _gemini_threshold(self) -> float:
+        """Loud enough to be the user: 3x the echo seen during this answer, min 1200."""
+        if len(self._echo_levels) >= 10:
+            med = sorted(self._echo_levels)[len(self._echo_levels) // 2]
+            return max(_GEMINI_BARGE_LEVEL, med * _GEMINI_ECHO_MARGIN)
+        return _GEMINI_BARGE_LEVEL
+
+    async def _gemini_mute_or_barge(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        """While Gemini answers: mute the mic (own echo would interrupt her), unless
+        the microphone shows the user talking over (3 loud chunks over the echo floor)
+        — then flush the held-back audio and open the mic so Gemini interrupts itself.
+        Returns the event to forward (None when it stayed muted)."""
+        audio = event.get("audio")
+        level = self._pcm_level(audio)
+        if level is None:
+            return event
+        self._echo_levels.append(level)
+        if level >= self._gemini_threshold():
+            self._gemini_loud_run += 1
+            if self._gemini_loud_run >= _GEMINI_BARGE_CHUNKS:
+                self._gemini_barge = True
+                self._gemini_loud_run = 0
+                log.info("%s: barge-in detected (Gemini) — opening the mic", self._label)
+                for held in list(self._gemini_held):
+                    await self._send_up({"type": "input_audio_buffer.append", "audio": held})
+                self._gemini_held.clear()
+                return event  # the current chunk goes straight through too
+        else:
+            self._gemini_loud_run = 0
+        self._gemini_held.append(str(audio))
+        try:
+            n = len(base64.b64decode(str(audio)))
+        except ValueError:
+            return event
+        return {**event, "audio": base64.b64encode(b"\x00" * n).decode()} if n else event
 
     def _gate_audio(self, event: dict[str, Any]) -> dict[str, Any]:
         """Send the room's noise to the provider as silence (Qwen's VAD answers noise)."""
@@ -544,6 +610,10 @@ class RealtimeRelay:
             self._created += 1
             self._last_created_at = now
             self._speech_since_created = False
+            self._gemini_barge = False
+            self._gemini_loud_run = 0
+            self._echo_levels.clear()
+            self._gemini_held.clear()
             self._turn_open = False  # this response is the answer
             self._hold_open = False  # a real response takes the placeholder's place
             self._changed.set()

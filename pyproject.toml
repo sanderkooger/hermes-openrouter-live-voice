@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-openrouter-live-voice"
-version = "0.7.8"
+version = "0.7.9"
 description = "Realtime, interruptible voice conversations with Hermes Agent profiles via OpenRouter Realtime"
 readme = "README.md"
 license = { text = "MIT" }
