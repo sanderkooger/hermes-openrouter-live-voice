@@ -121,6 +121,10 @@ class RealtimeRelay:
         self._delegate = delegate
         self._label = label
         self._model = model or ""
+        # Gemini Live (OpenRouter translation) cannot cancel or truncate a response
+        # (new audio interrupts it) and it auto-interrupts on any speech it hears —
+        # including the client's own echo unless we mute the mic while it speaks.
+        self._gemini = self._model.lower().startswith("google/gemini")
         self._tool_name = persona.delegate_tool_name
         self._calls: dict[str, _PendingCall] = {}
         self._call_names: dict[str, str] = {}
@@ -269,6 +273,14 @@ class RealtimeRelay:
                     self._suppress_auto_until = time.monotonic() + _DROP_ECHO_WINDOW_S
             log.debug("%s: dropping unsupported client event %s", self._label, etype)
             return
+        if self._gemini and etype in ("response.cancel", "conversation.item.truncate"):
+            # Gemini Live answers unsupported_event to both; its own VAD interrupts on
+            # new audio. Keep the relay's bookkeeping, skip the upstream event.
+            if etype == "response.cancel":
+                await self._cancel_calls()
+                self._turn_open = True
+            log.debug("%s: dropping client %s (Gemini Live cannot cancel/truncate)", self._label, etype)
+            return
         if etype == "session.update":
             event = self._rewrite_session_update(event)
         elif etype == "response.cancel":
@@ -324,6 +336,17 @@ class RealtimeRelay:
                 self._turn_open = True
         if etype == "input_audio_buffer.append":
             event = self._gate_audio(event)
+            if self._gemini and not self._idle.is_set():
+                # The answer is playing; the kiosk's mic also carries her voice.
+                # Gemini interrupts on speech, so her own echo would cut her off.
+                audio = event.get("audio")
+                if isinstance(audio, str) and audio:
+                    try:
+                        n = len(base64.b64decode(audio))
+                    except ValueError:
+                        n = 0
+                    if n:
+                        event = {**event, "audio": base64.b64encode(b"\x00" * n).decode()}
         await self._send_up(event)
 
     def _gate_audio(self, event: dict[str, Any]) -> dict[str, Any]:

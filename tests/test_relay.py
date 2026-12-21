@@ -307,13 +307,15 @@ class FakeClient:
 
 
 @asynccontextmanager
-async def relaying(tmp_path: Path, delegate: FakeDelegate | None = None, session: bool = True):
+async def relaying(tmp_path: Path, delegate: FakeDelegate | None = None, session: bool = True,
+                    model: str | None = None):
     (tmp_path / "assistant.yaml").write_text(GOOD, encoding="utf-8")
     persona = load_personas(tmp_path, ENV).get("assistant")
     assert persona is not None
     up, client = FakeUpstream(), FakeClient()
     delegate = delegate or FakeDelegate()
-    relay = RealtimeRelay(ws=client, persona=persona, upstream=up, delegate=delegate, label="t")
+    relay = RealtimeRelay(ws=client, persona=persona, upstream=up, delegate=delegate, label="t",
+                          model=model)
     task = asyncio.create_task(relay.run())
     if session:
         client.send(SESSION_UPDATE)
@@ -726,3 +728,30 @@ async def test_dropped_echo_speech_cancels_the_auto_answer(tmp_path: Path) -> No
         await settle()
         assert not any(e["type"] == "response.done" for e in client.received)
         assert not any(e["type"] == "response.output_audio.delta" for e in client.received)
+
+
+async def test_gemini_relay_drops_cancel_truncate_and_mutes_echo(tmp_path: Path) -> None:
+    """Gemini Live cannot cancel/truncate and auto-interrupts on any speech: the
+    relay drops those client events and silences the mic while a response plays."""
+    import base64
+    audio = base64.b64encode(b"\x01\x02" * 240).decode()
+    silent = base64.b64encode(b"\x00" * 480).decode()
+    async with relaying(tmp_path, model="google/gemini-3.8-live") as (up, client, _):
+        up.feed(CREATED)
+        await settle()
+        client.send({"type": "response.cancel"})
+        client.send({"type": "conversation.item.truncate", "item_id": "i1", "content_index": 0,
+                     "audio_end_ms": 100})
+        client.send({"type": "input_audio_buffer.append", "audio": audio})
+        await settle()
+        assert "response.cancel" not in up.types()
+        assert "conversation.item.truncate" not in up.types()
+        appended = [e for e in up.sent if e["type"] == "input_audio_buffer.append"]
+        assert appended and appended[-1]["audio"] == silent
+        # once the response is done the mic flows again
+        up.feed(DONE)
+        await settle()
+        client.send({"type": "input_audio_buffer.append", "audio": audio})
+        await settle()
+        appended = [e for e in up.sent if e["type"] == "input_audio_buffer.append"]
+        assert appended[-1]["audio"] == audio
