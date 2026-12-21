@@ -98,6 +98,7 @@ class ModelEntry(BaseModel):
     label: str | None = None
     voice: str | None = None  # overrides the persona-level voice for this model
     voices: list[str] | None = None  # optional: other voice names to offer in the UI
+    voice_labels: dict[str, str] | None = None  # optional: labels shown in the UI voice list
     notes: str | None = None
     turn_detection: dict[str, Any] | None = None  # overrides the persona-level setting
 
@@ -207,6 +208,7 @@ class ModelChoice:
     default: bool = False
     configured: bool = True
     turn_detection: dict[str, Any] | None = None
+    voice_labels: dict[str, str] | None = None
 
     @property
     def tools_supported(self) -> bool:
@@ -218,6 +220,7 @@ class ModelChoice:
             "label": self.label,
             "voice": self.voice,
             "voices": list(self.voices),
+            "voice_labels": dict(self.voice_labels or {}),
             "notes": self.notes,
             "default": self.default,
             "tools_supported": self.tools_supported,
@@ -286,7 +289,8 @@ class Persona:
             if explicit_voice and explicit_voice != choice.voice:
                 return ModelChoice(choice.slug, choice.label, explicit_voice, choice.voices,
                                    choice.notes, choice.default,
-                                   turn_detection=choice.turn_detection)
+                                   turn_detection=choice.turn_detection,
+                                   voice_labels=choice.voice_labels)
             return choice
         shown = model if is_model_slug(model) else "(invalid slug)"
         if not allow_adhoc:
@@ -378,7 +382,7 @@ def resolve_models(spec: PersonaFile) -> tuple[ModelChoice, ...]:
         td = entry.turn_detection if entry.turn_detection is not None else spec.turn_detection
         choices.append(ModelChoice(entry.slug, entry.label or entry.slug, voice, voices,
                                    entry.notes, default=entry.slug == default_slug,
-                                   turn_detection=td))
+                                   turn_detection=td, voice_labels=entry.voice_labels))
     return tuple(choices)
 
 

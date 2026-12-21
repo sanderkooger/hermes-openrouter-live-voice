@@ -49,7 +49,7 @@ def test_healthz_and_personas_expose_no_secrets(tmp_path: Path) -> None:
         first = dict(personas[0])
         assert first.pop("models") == [{
             "slug": "fish-audio/realtime-1-mini", "label": "fish-audio/realtime-1-mini", "voice": "reese",
-            "voices": [], "notes": None, "default": True, "tools_supported": True}]
+            "voices": [], "voice_labels": {}, "notes": None, "default": True, "tools_supported": True}]
         assert first == {"name": "assistant", "display_name": "Assistant",
                          "voice_model": "fish-audio/realtime-1-mini", "delegate_tool": "ask_hermes",
                          "available": True, "default": True, "allow_adhoc": False}

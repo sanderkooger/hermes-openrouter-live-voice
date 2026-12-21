@@ -329,8 +329,9 @@ function onModelChange(silent) {
   ui.model.textContent = m ? m.slug : "";
   // Voice names are model specific: only offer a picker when the persona lists several.
   const voices = m && m.voices ? m.voices : [];
+  const labels = (m && m.voice_labels) || {};
   ui.voiceSel.textContent = "";
-  for (const v of voices) ui.voiceSel.appendChild(new Option(v, v));
+  for (const v of voices) ui.voiceSel.appendChild(new Option(labels[v] ? `${v} — ${labels[v]}` : v, v));
   if (m && m.voice && voices.includes(m.voice)) ui.voiceSel.value = m.voice;
   ui.voiceSel.hidden = voices.length < 2;
 
