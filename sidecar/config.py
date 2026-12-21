@@ -508,6 +508,8 @@ class Settings:
     allowed_origins: frozenset[str] = frozenset()
     allow_adhoc_models: bool = False
     log_level: str = "INFO"
+    # JSONL usage log (durations + upstream-reported cost). None disables it.
+    usage_log: Path | None = None
 
     @property
     def realtime_models_url(self) -> str:
@@ -547,4 +549,6 @@ class Settings:
             allowed_origins=origins,
             allow_adhoc_models=(env.get("ALLOW_ADHOC_MODELS") or "").strip().lower() in _TRUTHY,
             log_level=level,
+            usage_log=(None if (env.get("USAGE_LOG") or "").strip().lower() in ("off", "none", "0")
+                       else Path((env.get("USAGE_LOG") or "data/usage.jsonl").strip())),
         )

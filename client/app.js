@@ -10,6 +10,7 @@ const ui = {
   persona: $("persona"), toggle: $("toggle"), dot: $("dot"), status: $("statusText"),
   meter: $("meter").firstElementChild, notice: $("notice"), log: $("log"), model: $("model"),
   modelSel: $("modelSel"), voiceSel: $("voiceSel"), allRow: $("allModelsRow"), all: $("allModels"),
+  usageBox: $("usageBox"), usage: $("usage"),
 };
 
 let personas = [];
@@ -408,3 +409,47 @@ ui.all.addEventListener("change", onAllModelsToggle);
 ui.toggle.addEventListener("click", () => (ws ? disconnect() : connect()));
 window.addEventListener("pagehide", () => { if (ws) { try { ws.close(1000); } catch (_) { /* ignore */ } } });
 loadPersonas();
+
+// ---- usage / cost ----------------------------------------------------------
+function fmtDur(sec) {
+  if (sec < 90) return `${Math.round(sec)}s`;
+  if (sec < 5400) return `${(sec / 60).toFixed(1)}m`;
+  return `${(sec / 3600).toFixed(2)}h`;
+}
+function fmtUsd(x) {
+  if (x == null) return "—";
+  if (x >= 1) return `$${x.toFixed(2)}`;
+  if (x >= 0.01) return `$${x.toFixed(3)}`;
+  return `$${x.toFixed(4)}`;
+}
+function esc(t) {
+  return String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+async function loadUsage() {
+  try {
+    const res = await fetch("api/usage", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const groups = data.groups || [];
+    if (!groups.length) {
+      ui.usage.textContent = "No sessions recorded yet.";
+      return;
+    }
+    const rows = groups.map((g) => `<tr>
+      <td>${esc(g.channel)}</td>
+      <td>${esc(g.model)}</td>
+      <td class="num">${g.sessions}</td>
+      <td class="num">${fmtDur(g.duration_s)}</td>
+      <td class="num">${g.cost_rows ? fmtUsd(g.cost_usd) : "—"}</td>
+      <td class="num" title="upstream-reported cost / wall-clock time">${fmtUsd(g.cost_per_hour_usd)}/h</td>
+    </tr>`).join("");
+    ui.usage.innerHTML = `<table class="usage">
+      <thead><tr><th>Channel</th><th>Model</th><th class="num">Calls</th>
+      <th class="num">Time</th><th class="num">Cost</th><th class="num">Rate</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      <div class="msg note">${data.rows} log rows · ${esc(data.log || "")}</div>`;
+  } catch (err) {
+    ui.usage.textContent = `Could not load usage: ${err.message || err}`;
+  }
+}
+ui.usageBox.addEventListener("toggle", () => { if (ui.usageBox.open) loadUsage(); });

@@ -165,6 +165,9 @@ class RealtimeRelay:
         self._hold_open = False
         self._holds = 0
         self._levels: deque[float] = deque(maxlen=_GATE_WINDOW)
+        # The upstream's own accounting (openrouter.session.cost), when it sends it.
+        self.cost_usd: float | None = None
+        self.upstream_ms: int | None = None
 
     async def run(self) -> str:
         """Bridge until either side closes. Always closes the upstream socket."""
@@ -491,6 +494,14 @@ class RealtimeRelay:
     async def _from_upstream(self, event: dict[str, Any]) -> None:
         """Nothing in here may wait for upstream state: this is what reads it."""
         etype = event.get("type")
+        if etype == "openrouter.session.cost":
+            cost = event.get("cost_dollars")
+            if isinstance(cost, (int, float)):
+                self.cost_usd = float(cost)
+            ms = event.get("duration_ms")
+            if isinstance(ms, (int, float)):
+                self.upstream_ms = int(ms)
+            return  # OpenRouter's accounting, not an OpenAI-protocol event
         if etype in ("conversation.item.input_audio_transcription.completed",
                      "conversation.item.input_audio_transcription.done"):
             # Qwen transcribes the caller itself: this is what the model heard.

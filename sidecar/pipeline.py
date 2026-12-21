@@ -145,6 +145,9 @@ class VoiceSession:
         self._expected_errors: set[str] = set()
         self._ids = itertools.count(1)
         self.close_reason: str = "closed"
+        # The upstream's own accounting (openrouter.session.cost), when it sends it.
+        self.cost_usd: float | None = None
+        self.upstream_ms: int | None = None
 
     # -- lifecycle
 
@@ -210,6 +213,14 @@ class VoiceSession:
     # -- upstream -> browser
 
     async def handle_upstream_event(self, raw: rt.Event) -> None:
+        if raw.get("type") == "openrouter.session.cost":
+            cost = raw.get("cost_dollars")
+            if isinstance(cost, (int, float)):
+                self.cost_usd = float(cost)
+            ms = raw.get("duration_ms")
+            if isinstance(ms, (int, float)):
+                self.upstream_ms = int(ms)
+            return  # OpenRouter's accounting, not a protocol event for the browser
         event = rt.parse_server_event(raw)
         match event:
             case rt.AudioDelta(pcm=pcm, response_id=rid):

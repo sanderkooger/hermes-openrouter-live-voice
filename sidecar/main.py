@@ -27,6 +27,7 @@ from .delegate import HermesDelegate
 from .pipeline import Upstream, VoiceSession
 from .realtime import RealtimeConnection, UpstreamConnectError, quirks_for
 from .relay import RealtimeRelay
+from .usage import UsageLog
 
 log = logging.getLogger("hermes_live_voice")
 
@@ -185,7 +186,8 @@ def create_app(
     settings = settings or Settings.from_env()
     registry = registry if registry is not None else load_personas(settings.personas_dir)
     started = time.monotonic()
-    state: dict[str, Any] = {"sessions": 0, "http": http_client}
+    state: dict[str, Any] = {"sessions": 0, "http": http_client,
+                             "usage": UsageLog(settings.usage_log)}
     models_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     @asynccontextmanager
@@ -257,6 +259,11 @@ def create_app(
         models_cache[who.name] = (time.monotonic(), models)
         return JSONResponse({"data": models, "cached": False}, headers=headers)
 
+    @app.get("/api/usage")
+    async def usage() -> JSONResponse:
+        """Aggregated usage log: per model sessions, duration, cost, $/hour."""
+        return JSONResponse(state["usage"].summary(), headers={"Cache-Control": "no-store"})
+
     @app.post("/api/tts")
     async def tts(body: _TTSBody) -> Response:
         """Text -> speech with a persona's voice: raw 24 kHz 16-bit mono PCM.
@@ -269,8 +276,10 @@ def create_app(
         voice = (body.voice or "").strip() or who.voice or ""
         if voice and not is_safe_voice(voice):
             return JSONResponse({"error": "Invalid voice name."}, status_code=400)
+        t0 = time.monotonic()
+        tts_model = who.tts_model or DEFAULT_TTS_MODEL
         payload: dict[str, Any] = {
-            "model": who.tts_model or DEFAULT_TTS_MODEL,
+            "model": tts_model,
             "input": body.text,
             "response_format": "pcm",
         }
@@ -293,6 +302,8 @@ def create_app(
                  "upstream_status": response.status_code},
                 status_code=502,
             )
+        state["usage"].record(channel="tts", persona=who.name, model=tts_model, voice=voice,
+                              chars=len(body.text), duration_s=round(time.monotonic() - t0, 2))
         return Response(content=response.content,
                         headers={"Content-Type": f"audio/pcm; rate={TTS_PCM_RATE}; channels=1"})
 
@@ -303,6 +314,7 @@ def create_app(
         if who is None:
             return JSONResponse({"error": "Unknown persona."}, status_code=404)
         audio = await request.body()
+        t0 = time.monotonic()
         if not audio or len(audio) > STT_MAX_BYTES:
             return JSONResponse({"error": "Expected a non-empty WAV body up to 25 MB."}, status_code=400)
         try:
@@ -327,6 +339,9 @@ def create_app(
             text = str(response.json().get("text", ""))
         except ValueError:
             return JSONResponse({"error": "OpenRouter returned an unexpected transcript."}, status_code=502)
+        state["usage"].record(channel="stt", persona=who.name,
+                              model=who.stt_model or DEFAULT_STT_MODEL, bytes=len(audio),
+                              duration_s=round(time.monotonic() - t0, 2))
         return JSONResponse({"text": text})
 
     @app.websocket("/ws")
@@ -397,6 +412,11 @@ def create_app(
             )
             await session.run()  # closes upstream in its own finally
             upstream = None
+            state["usage"].record(channel="web", persona=persona.name, model=choice.slug,
+                                  voice=choice.voice, session=label,
+                                  duration_s=round(time.monotonic() - t0, 2),
+                                  close_reason=session.close_reason,
+                                  cost_usd=session.cost_usd, upstream_ms=session.upstream_ms)
             if session.close_reason == "upstream_closed":
                 await browser.fail("The voice model closed the session.", 1011)
             log.info("%s: voice session ended (%s, %.0fs)", label, session.close_reason,
@@ -478,6 +498,11 @@ def create_app(
             log.info("%s: realtime relay started (model=%s)", label, choice.slug)
             reason = await relay.run()
             upstream = None
+            state["usage"].record(channel="relay", persona=persona.name, model=choice.slug,
+                                  voice=persona.voice, session=label,
+                                  duration_s=round(time.monotonic() - t0, 2),
+                                  close_reason=reason, cost_usd=relay.cost_usd,
+                                  upstream_ms=relay.upstream_ms)
             log.info("%s: realtime relay ended (%s, %.0fs)", label, reason,
                      time.monotonic() - t0)
         except Exception:  # noqa: BLE001

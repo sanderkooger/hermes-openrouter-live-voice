@@ -163,6 +163,7 @@ Everything is documented in [docs/configuration.md](docs/configuration.md). The 
 | `DEFAULT_PERSONA` | no | – | Persona preselected in the UI. |
 | `MAX_SESSIONS` | no | `5` | Concurrent voice sessions allowed. |
 | `ALLOW_ADHOC_MODELS` | no | `false` | `true` lets a session use any OpenRouter realtime model, not only those in the persona's `models`. |
+| `USAGE_LOG` | no | `data/usage.jsonl` | JSONL usage log (per session: model, duration, upstream-reported cost). `off` disables it. Mount a volume on `/app/data` to keep it across restarts; see **Usage & cost** below. |
 | `ALLOWED_ORIGINS` | no | – | Extra browser origins allowed to open the WebSocket. |
 | `LOG_LEVEL` | no | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 
@@ -232,6 +233,27 @@ Things that affect your bill:
 - OpenRouter closes sessions after **5 minutes idle** and allows **5 concurrent sessions per account**.
 - Each session places a **$0.50 spend hold**.
 - The Hermes profile's own model usage (the actual agent work) is billed wherever that profile's model is billed.
+
+## Usage & cost (measure, then do the math)
+
+Every voice session (browser `/ws` and the `/realtime` relay) and every
+`/api/tts` / `/api/stt` call appends one line to `USAGE_LOG`
+(default `data/usage.jsonl`): model, wall-clock duration, and — when the
+provider sends OpenRouter's `openrouter.session.cost` event — its
+`cost_dollars` and `duration_ms`. No extra API call is needed.
+
+`GET /api/usage` aggregates the file per channel + model: sessions, total
+time, total cost, and `cost_per_hour_usd = cost / (time / 3600)`. The web UI
+has a collapsible **Usage & cost per hour** panel (same numbers as a table), and
+`recent` in the JSON is the last 30 raw rows.
+
+```bash
+curl -s http://127.0.0.1:8787/api/usage | jq '.groups[] | {model, sessions, duration_s, cost_per_hour_usd}'
+```
+
+So a model's real $/hour can be recomputed from actual sessions instead of the
+list-price estimate. (Per-minute/per-hour models also report a session cost
+event; the rate then just confirms list price.)
 
 ## Home Assistant, turn based (Wyoming STT/TTS)
 

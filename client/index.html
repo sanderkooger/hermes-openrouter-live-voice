@@ -46,6 +46,11 @@
     .msg.assistant { align-self:flex-start; background:var(--bg); border:1px solid var(--border); }
     .msg.note { align-self:center; color:var(--muted); font-size:.82rem; padding:2px 8px; }
     footer { color:var(--muted); font-size:.78rem; padding:0 16px 12px; text-align:center; }
+    details.panel > summary { cursor:pointer; color:var(--muted); font-size:.9rem; }
+    table.usage { width:100%; border-collapse:collapse; font-size:.8rem; margin-top:8px; }
+    table.usage th, table.usage td { text-align:left; padding:3px 6px; border-bottom:1px solid var(--border); }
+    table.usage th { color:var(--muted); font-weight:500; }
+    table.usage .num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
   </style>
 </head>
 <body>
@@ -66,6 +71,10 @@
     </div>
     <div id="notice" class="panel" role="alert"></div>
     <div id="log" class="panel" aria-live="polite"></div>
+    <details class="panel" id="usageBox">
+      <summary>Usage &amp; cost per hour</summary>
+      <div id="usage">Open to load…</div>
+    </details>
   </main>
   <footer>Just start talking — you can interrupt at any time. Headphones give the best results.</footer>
   <script src="app.js"></script>

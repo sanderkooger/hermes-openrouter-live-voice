@@ -18,6 +18,9 @@ services:
     volumes:
       # Your personas (one YAML per persona). Edit, then `docker compose restart`.
       - ./personas:/app/personas:ro
+      # Usage log (per-session duration + upstream-reported cost) for GET /api/usage.
+      # Keep it writable by the container user (uid 10001).
+      - ./data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import os,sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8787')+'/healthz', timeout=3).status == 200 else 1)"]
       interval: 30s
