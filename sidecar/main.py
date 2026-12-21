@@ -273,7 +273,7 @@ def create_app(
         who = registry.get(body.persona)
         if who is None:
             return JSONResponse({"error": "Unknown persona."}, status_code=404)
-        voice = (body.voice or "").strip() or who.voice or ""
+        voice = (body.voice or "").strip() or who.tts_voice or who.voice or ""
         if voice and not is_safe_voice(voice):
             return JSONResponse({"error": "Invalid voice name."}, status_code=400)
         t0 = time.monotonic()

@@ -133,6 +133,8 @@ class PersonaFile(BaseModel):
     transcription_model: str | None = None
     # Optional: TTS model for POST /api/tts (default qwen/qwen-audio-3.1-tts-flash).
     tts_model: str | None = None
+    # Optional: TTS voice for POST /api/tts (None -> the persona's live voice).
+    tts_voice: str | None = None
     # Optional: STT model for POST /api/stt (default qwen/qwen-audio-3.1-asr-flash).
     stt_model: str | None = None
     # Optional `audio.input.turn_detection` override for every model of this persona
@@ -248,6 +250,7 @@ class Persona:
     hermes_api_key: SecretStr = field(repr=False)
     models: tuple[ModelChoice, ...] = ()  # always >= 1 entry for a loaded persona
     tts_model: str | None = None  # POST /api/tts; None -> DEFAULT_TTS_MODEL
+    tts_voice: str | None = None  # POST /api/tts; None -> the persona's live voice
     stt_model: str | None = None  # POST /api/stt; None -> DEFAULT_STT_MODEL
 
     def __post_init__(self) -> None:
@@ -413,6 +416,7 @@ def resolve_persona(spec: PersonaFile, env: Mapping[str, str]) -> Persona:
         delegate_timeout_s=spec.delegate_timeout_s,
         transcription_model=spec.transcription_model,
         tts_model=spec.tts_model,
+        tts_voice=spec.tts_voice,
         stt_model=spec.stt_model,
         openrouter_api_key=SecretStr(or_key),
         hermes_api_key=SecretStr(hermes_key),
